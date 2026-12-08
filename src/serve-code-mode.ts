@@ -435,27 +435,44 @@ async function executeScript(
       }),
     },
   ];
-  let handedOff = false;
+  let ownsSlot = true;
+  let launched = false;
+  const handedOff = Promise.withResolvers<void>();
   let sandbox: CodemodeSandbox | undefined;
   try {
+    const assets = await sandboxAssets();
+    if (signal?.aborted) return failure('aborted', CANCELLED);
     sandbox = new CodemodeSandbox({
       tools,
       globals,
       timeoutMs: Math.max(1, deadline - Date.now()),
       memoryLimitBytes: limits.memoryBytes,
-      ...(await compiledSandboxAssets()),
-      onWorkerStarted(exited) {
-        handedOff = true;
-        void exited.then(release, release);
+      ...assets,
+      acquireWorker() {
+        ownsSlot = false;
+        handedOff.resolve();
+        return release;
       },
     });
+    launched = true;
     return await sandbox.execute(code, signal ? { signal } : undefined);
   } catch (error) {
     return failure('sandbox', `The sandbox could not run the script: ${describeError(error)}`);
   } finally {
     await sandbox?.close();
-    if (!handedOff) release();
+    if (ownsSlot && launched) await Promise.race([handedOff.promise, delay(LAUNCH_GRACE_MS)]);
+    if (ownsSlot) release();
   }
+}
+
+// pi-codemode launches a worker for every execution that was not cancelled before it began, even
+// one that ends first, and reports it through acquireWorker. With the wasm already loaded that
+// report follows within a few microtasks, so the slot passes to the worker instead of being freed
+// while a worker is still to come.
+const LAUNCH_GRACE_MS = 1_000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref());
 }
 
 const CANCELLED = 'the client cancelled the call.';
@@ -475,15 +492,16 @@ async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefi
 
 // A compiled binary has neither the QuickJS wasm nor pi-codemode's worker on disk: both are
 // embedded, the worker as an extra entrypoint that scripts/build-bun.ts adds at this path.
-async function compiledSandboxAssets(): Promise<Pick<CodemodeSandboxOptions, 'wasm' | 'workerUrl'>> {
+async function sandboxAssets(): Promise<Pick<CodemodeSandboxOptions, 'wasm' | 'workerUrl'>> {
   const bun = (globalThis as { Bun?: { isStandaloneExecutable?: boolean } }).Bun;
-  if (bun?.isStandaloneExecutable !== true) return {};
+  if (bun?.isStandaloneExecutable !== true) return { wasm: await loadQuickJSWasm() };
   const { default: wasmPath } = await import('./code-mode-wasm.js');
-  return { wasm: loadQuickJSWasm(wasmPath), workerUrl: './src/code-mode-worker.ts' };
+  return { wasm: await loadQuickJSWasm(wasmPath), workerUrl: './src/code-mode-worker.ts' };
 }
 
 // Slots are held until the worker exits, not until the result settles: a stopped worker can keep
-// computing briefly, and it still counts against the limit until it is gone.
+// computing briefly, and it still counts against the limit until it is gone. pi-codemode releases
+// a slot it was handed through acquireWorker when the worker exits or fails to start.
 async function acquireSlot(
   slots: ScriptSlots,
   deadline: number,

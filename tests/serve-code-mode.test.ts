@@ -13,6 +13,44 @@ import {
   truncateMiddle,
 } from '../src/serve-code-mode.js';
 
+const sandboxProbe = vi.hoisted(() => ({
+  live: 0,
+  peak: 0,
+  loadGate: undefined as Promise<void> | undefined,
+  breakWorker: false,
+}));
+
+vi.mock('@earendil-works/pi-codemode', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@earendil-works/pi-codemode')>();
+  class ObservedSandbox extends actual.CodemodeSandbox {
+    constructor(options: ConstructorParameters<typeof actual.CodemodeSandbox>[0] = {}) {
+      super({
+        ...options,
+        ...(sandboxProbe.breakWorker ? { workerUrl: 'not-a-worker-path' } : {}),
+        ...(options.wasm === undefined && sandboxProbe.loadGate
+          ? { wasm: sandboxProbe.loadGate.then(() => actual.loadQuickJSWasm()) }
+          : {}),
+        onWorkerStarted(exited) {
+          sandboxProbe.live += 1;
+          sandboxProbe.peak = Math.max(sandboxProbe.peak, sandboxProbe.live);
+          void exited.then(() => {
+            sandboxProbe.live -= 1;
+          });
+          options.onWorkerStarted?.(exited);
+        },
+      });
+    }
+  }
+  return {
+    ...actual,
+    CodemodeSandbox: ObservedSandbox,
+    loadQuickJSWasm: async (path?: string) => {
+      if (sandboxProbe.loadGate) await sandboxProbe.loadGate;
+      return await actual.loadQuickJSWasm(path);
+    },
+  };
+});
+
 const keepAlive = (name: string): ServerDefinition => ({
   name,
   description: `${name} server`,
@@ -985,6 +1023,54 @@ describe('code-mode isolation from the serving process', () => {
       type: 'text',
       text: expect.stringMatching(/^Error:\nThe sandbox could not run the script: /),
     });
+    expect(await codeMode.call('execute', { code: 'return 2;' })).toEqual({
+      content: [{ type: 'text', text: 'Result:\n2' }],
+    });
+  });
+
+  it('never runs more workers than its limit when scripts are cancelled while the sandbox loads', async () => {
+    const runtime = runtimeFor({ s: async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }] });
+    const { codeMode } = withRuntime(runtime, ['s'], { maxConcurrentScripts: 1, timeoutMs: 5_000 });
+    const load = Promise.withResolvers<void>();
+    sandboxProbe.loadGate = load.promise;
+    sandboxProbe.peak = 0;
+    try {
+      const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+      const cancelled: ReturnType<typeof codeMode.call>[] = [];
+      for (let index = 0; index < 2; index += 1) {
+        const controller = new AbortController();
+        cancelled.push(codeMode.call('execute', { code: 'return "should not run";' }, controller.signal));
+        await pause();
+        controller.abort();
+        await pause();
+      }
+      const third = codeMode.call('execute', { code: 'return "third";' });
+      await pause();
+      load.resolve();
+      for (const result of await Promise.all(cancelled)) {
+        expect(result?.isError).toBe(true);
+        expect(result?.content[0]).toEqual({ type: 'text', text: expect.stringContaining('cancelled') });
+      }
+      expect(await third).toEqual({ content: [{ type: 'text', text: 'Result:\nthird' }] });
+      await vi.waitFor(() => expect(sandboxProbe.live).toBe(0));
+      expect(sandboxProbe.peak).toBe(1);
+    } finally {
+      sandboxProbe.loadGate = undefined;
+    }
+  });
+
+  it('frees the slot of a worker that fails to start', async () => {
+    const runtime = runtimeFor({ s: async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }] });
+    const { codeMode } = withRuntime(runtime, ['s'], { maxConcurrentScripts: 1 });
+    sandboxProbe.breakWorker = true;
+    let failed: Awaited<ReturnType<typeof codeMode.call>>;
+    try {
+      failed = await codeMode.call('execute', { code: 'return 1;' });
+    } finally {
+      sandboxProbe.breakWorker = false;
+    }
+    expect(failed?.isError).toBe(true);
+    expect(failed?.content[0]).toEqual({ type: 'text', text: expect.stringContaining('Failed to start worker') });
     expect(await codeMode.call('execute', { code: 'return 2;' })).toEqual({
       content: [{ type: 'text', text: 'Result:\n2' }],
     });
