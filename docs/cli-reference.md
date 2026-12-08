@@ -116,7 +116,7 @@ three tool definitions however many servers and tools are behind them.
 - `search_tools({ query, limit? })` ranks tools by name, server and
   description and returns call signatures such as
   `mcp.linear.list_issues(args?: { assignee?: string; limit?: number })`. An
-  empty query lists every tool.
+  empty query lists every tool (or `limit` of them), cut to the output limit.
 - `describe_tool({ server, tool })` returns the full description and the
   input and output JSON schemas.
 - `execute({ code })` runs `code` as the body of an async JavaScript function.
@@ -124,41 +124,47 @@ three tool definitions however many servers and tools are behind them.
   `call(server, tool, args)`) calls a served tool through the daemon and
   resolves to its structured content, else its text, parsed when it is a JSON
   object or array. Other text, numbers included, stays a string so long IDs
-  keep every digit. A tool error throws. `searchTools` and `describeTool` are available
-  inside the script, and `console.*` lines come back with the result. Only the
-  script's return value and logs enter the client's context, cut from the
-  middle past the output limit.
+  keep every digit. A tool error throws. `searchTools` and `describeTool` are
+  available inside the script, and `console.*` lines come back with the
+  result. Only the script's return value and logs enter the client's context.
 
 Scripts run in QuickJS compiled to WebAssembly, one fresh instance per
-`execute` call. A script has no filesystem, network, process, timer, `require`
-or `import` access: the served tools are its only way out, so code mode grants
-a client nothing beyond the tools the bridge already serves. Nothing persists
-between calls.
+`execute` call, on a worker thread of its own. A script has no filesystem,
+network, process, timer, `require` or `import` access: the served tools are
+its only way out, so code mode grants a client nothing beyond the tools the
+bridge already serves. Nothing persists between calls. The worker keeps a busy
+or wedged script from holding up the bridge's other clients; a script that
+has not reported shortly after its time limit has its worker terminated.
 
-| Limit                                           | Default   | Environment variable                  |
-| ----------------------------------------------- | --------- | ------------------------------------- |
-| Wall-clock time per script, tool calls included | 120000 ms | `MCPORTER_CODE_MODE_TIMEOUT_MS`       |
-| Sandbox memory                                  | 64 MB     | `MCPORTER_CODE_MODE_MEMORY_MB`        |
-| Tool calls per script                           | 200       | `MCPORTER_CODE_MODE_MAX_TOOL_CALLS`   |
-| Characters returned (result and logs)           | 24000     | `MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS` |
-| Tool and lookup arguments sent per script       | 16 MB     | `MCPORTER_CODE_MODE_MAX_TRANSFER_MB`  |
+| Limit                                            | Default   | Environment variable                  |
+| ------------------------------------------------ | --------- | ------------------------------------- |
+| Wall-clock time per script                       | 120000 ms | `MCPORTER_CODE_MODE_TIMEOUT_MS`       |
+| Sandbox memory                                   | 64 MB     | `MCPORTER_CODE_MODE_MEMORY_MB`        |
+| Tool calls and `searchTools`/`describeTool` uses | 200       | `MCPORTER_CODE_MODE_MAX_TOOL_CALLS`   |
+| Characters returned (result, logs, errors)       | 24000     | `MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS` |
+| Tool and lookup arguments sent per script        | 16 MB     | `MCPORTER_CODE_MODE_MAX_TRANSFER_MB`  |
+| Scripts running at once                          | 4         | `MCPORTER_CODE_MODE_MAX_CONCURRENT`   |
 
-The bridge caches each server's tool listing for 60 seconds (30 seconds after
-a failure) and shares a listing already in progress. A call waits for a
-listing at most a quarter of its time limit: a server whose listing is slower
-is left out of that call, or served from its previous listing, while the
-listing finishes in the background under the same timeout `mcporter list`
-uses (30 s by default, `MCPORTER_LIST_TIMEOUT` to change it). Log text past the output limit is dropped as it is written,
-and arguments past the transfer limit fail the call that sends them, so a
-script cannot make the bridge hold more than these limits outside the
-sandbox's own memory.
+The time limit covers waiting for a free slot, listing the served tools, the
+script itself and the tool calls it makes; each tool call receives the time
+the script has left as its timeout. A script that runs past its time is
+stopped, but tool calls it already started keep running on their servers.
+Results, errors and log lines are cut to the output limit inside the sandbox
+before the bridge reads them, and arguments past the transfer limit fail the
+call that sends them. A large tool result still has to fit in the sandbox's
+memory; one that does not fails the script, not the bridge.
 
-A script that runs past its time is stopped, but tool calls it already started
-keep running on their servers. Each tool call receives the time the script has
-left as its timeout. Image and audio blocks in a tool's result reach the
-script with their data replaced by a size note.
+The bridge caches each server's tool listing for 60 seconds and shares a
+listing already in progress, across requests and across the `/mcp` and
+`/mcp/<server>` endpoints. A call waits for a listing at most a quarter of its
+time limit. A server whose listing is slower, or fails, is left out for 30
+seconds, or served from its last good listing if it has one, while the listing
+finishes in the background under the same per-server timeout as
+`mcporter list` (30 s by default, `MCPORTER_LIST_TIMEOUT` to change it).
 
-On `/mcp/<server>`, code mode is scoped to that one server.
+Image and audio blocks in a tool's result reach the script with their data
+replaced by a size note. On `/mcp/<server>`, code mode is scoped to that one
+server.
 
 ## `mcporter generate-cli`
 

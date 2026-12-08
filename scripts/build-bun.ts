@@ -97,7 +97,10 @@ async function main(): Promise<void> {
   const entryPath = path.join(distDir, '.mcporter-build-entry.ts');
   fs.writeFileSync(entryPath, createCompiledEntrypoint(projectRoot, version), 'utf8');
 
-  const buildArgs = ['build', entryPath, '--compile', '--outfile', outputPath];
+  // Code mode runs scripts in a worker thread. A compiled binary serves extra entrypoints relative to
+  // the project root, so src/code-sandbox-runner.ts finds this one at ./src/code-sandbox-worker.ts.
+  const sandboxWorkerPath = path.join(projectRoot, 'src', 'code-sandbox-worker.ts');
+  const buildArgs = ['build', entryPath, sandboxWorkerPath, '--compile', '--outfile', outputPath];
 
   if (options.minify) {
     buildArgs.push('--minify');

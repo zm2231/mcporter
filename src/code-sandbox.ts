@@ -10,19 +10,20 @@ export interface SandboxLimits {
   /** Wall-clock budget for the whole script, tool calls included. */
   readonly timeoutMs: number;
   readonly memoryBytes: number;
+  /** Tool calls and in-script lookups a script may make. */
   readonly maxToolCalls: number;
   /** Characters of log text kept for the result; the rest is dropped and counted. */
   readonly maxLogChars: number;
   /** Characters of tool and lookup arguments a script may send to the host in total. */
   readonly maxTransferChars: number;
-  /** Characters of serialized result the host reads; a larger result is reported, not copied. */
+  /** Characters of the result or error the host reads; a longer one is cut inside the sandbox. */
   readonly maxResultChars: number;
 }
 
 export interface SandboxHost {
   readonly catalog: ReadonlyMap<string, readonly string[]>;
   callTool(server: string, tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
-  lookup?(kind: 'search' | 'describe', args: readonly unknown[]): Promise<unknown>;
+  lookup?(kind: 'search' | 'describe', args: readonly unknown[], timeoutMs: number): Promise<unknown>;
 }
 
 export interface SandboxLogEntry {
@@ -37,34 +38,82 @@ export type SandboxOutcome =
 // QuickJS runs on the host's native stack inside WebAssembly. Past about 192 KB, deep recursion can
 // exhaust the host stack before QuickJS notices, on Node in particular; 128 KB keeps its own check first.
 const MAX_STACK_BYTES = 128 * 1024;
-const STACK_OVERFLOW = 'The script was stopped: its recursion went too deep (stack overflow).';
 const MAX_LOG_ENTRIES = 1000;
 const MAX_NAME_CHARS = 1024;
+const MAX_ERROR_PART_CHARS = 4000;
+
+export const SANDBOX_MESSAGES = {
+  time: 'The script was stopped: it ran past its time limit.',
+  memory: 'The script was stopped: it ran out of memory.',
+  stack: 'The script was stopped: its recursion went too deep (stack overflow).',
+} as const;
 
 // Runs inside QuickJS before the script. It captures the host bridge in a closure and deletes it from
 // globalThis, so a script only reaches tools through `call`, `mcp`, `searchTools` and `describeTool`.
-// It also keeps its own references to the built-ins it uses: a script can replace JSON.stringify or
-// Array.prototype methods, and that must not change what the bridge sends to the host.
+// It keeps its own references to the built-ins it uses, so a script that replaces JSON or Array
+// methods cannot change what the bridge sends. Results and errors leave the sandbox only as strings
+// it has already cut to the host's limit.
 const PRELUDE = String.raw`(() => {
   const host = globalThis.__mcporterHost;
   delete globalThis.__mcporterHost;
   const { stringify, parse } = JSON;
   const { apply } = Reflect;
   const { create, freeze, defineProperty, getPrototypeOf } = Object;
-  const hasOwn = Object.prototype.hasOwnProperty;
+  const ObjectPrototype = Object.prototype;
+  const hasOwn = ObjectPrototype.hasOwnProperty;
   const isArray = Array.isArray;
+  const arrayFrom = Array.from;
   const join = Array.prototype.join;
   const push = Array.prototype.push;
   const slice = String.prototype.slice;
+  const floor = Math.floor;
   const ErrorCtor = Error;
   const TypeErrorCtor = TypeError;
   const ProxyCtor = Proxy;
   const StringCtor = String;
   const MapCtor = Map;
   const SetCtor = Set;
-  const arrayFrom = Array.from;
   const logLimit = host.logLimit;
+  const resultLimit = host.resultLimit;
   const catalog = parse(host.catalog);
+
+  const clip = (text, max) => (text.length > max ? apply(slice, text, [0, max]) : text);
+  const cutMiddle = (text, max) => {
+    if (text.length <= max) return text;
+    const half = floor(max / 2);
+    return apply(slice, text, [0, half]) + '\n…[' + (text.length - 2 * half) +
+      ' characters cut: return less, or filter in the script]…\n' + apply(slice, text, [text.length - half]);
+  };
+  const toPlain = (key, value) => {
+    switch (typeof value) {
+      case 'bigint':
+        return StringCtor(value) + 'n';
+      case 'function':
+        return '[function ' + (value.name || 'anonymous') + ']';
+      case 'symbol':
+        return StringCtor(value);
+      case 'object':
+        if (value instanceof MapCtor || value instanceof SetCtor) return arrayFrom(value);
+        if (value instanceof ErrorCtor) return { name: value.name, message: value.message, stack: value.stack };
+        return value;
+      default:
+        return value;
+    }
+  };
+  const serialize = (value) => stringify(value, toPlain);
+  const describeThrown = (error) => {
+    try {
+      if (error instanceof ErrorCtor) {
+        const head = StringCtor(error.name) + ': ' + StringCtor(error.message);
+        const stack = typeof error.stack === 'string' ? error.stack : '';
+        return clip(stack ? head + '\n' + stack : head, resultLimit);
+      }
+      return clip('Uncaught ' + (typeof error === 'string' ? error : StringCtor(serialize(error))), resultLimit);
+    } catch {
+      return 'Uncaught value that could not be described';
+    }
+  };
+
   const encode = (value) => (value === undefined ? undefined : stringify(value));
   const decode = (envelope) => {
     const parsed = parse(envelope);
@@ -74,7 +123,7 @@ const PRELUDE = String.raw`(() => {
   const isPlainObject = (value) => {
     if (value === null || typeof value !== 'object' || isArray(value)) return false;
     const proto = getPrototypeOf(value);
-    return proto === null || proto === Object.prototype;
+    return proto === null || proto === ObjectPrototype;
   };
   const call = async (server, tool, args) => {
     if (typeof server !== 'string' || typeof tool !== 'string') {
@@ -89,9 +138,9 @@ const PRELUDE = String.raw`(() => {
   const strict = (target, describeMissing) =>
     new ProxyCtor(target, {
       get(object, key) {
+        if (typeof key === 'string' && apply(hasOwn, object, [key])) return object[key];
         if (typeof key !== 'string' || key === 'then' || key === 'toJSON') return undefined;
-        if (!apply(hasOwn, object, [key])) throw new ErrorCtor(describeMissing(key));
-        return object[key];
+        throw new ErrorCtor(describeMissing(key));
       },
     });
   const servers = create(null);
@@ -112,44 +161,22 @@ const PRELUDE = String.raw`(() => {
   const mcp = strict(freeze(servers), (server) =>
     "No server '" + server + "' is served here. Servers: " + names(serverNames) + '.'
   );
-  const toPlain = (key, value) => {
-    switch (typeof value) {
-      case 'bigint':
-        return StringCtor(value) + 'n';
-      case 'function':
-        return '[function ' + (value.name || 'anonymous') + ']';
-      case 'symbol':
-        return StringCtor(value);
-      case 'object':
-        if (value instanceof MapCtor) return arrayFrom(value);
-        if (value instanceof SetCtor) return arrayFrom(value);
-        if (value instanceof ErrorCtor) {
-          return { name: value.name, message: value.message, stack: value.stack };
-        }
-        return value;
-      default:
-        return value;
-    }
-  };
-  const serialize = (value) => {
-    try {
-      return stringify(value, toPlain);
-    } catch (error) {
-      return stringify('[unserializable result: ' + StringCtor(error && error.message) + ']');
-    }
-  };
-  host.expose(serialize);
+
   const format = (value) => {
     if (typeof value === 'string') return value;
-    if (value instanceof ErrorCtor) return StringCtor(value.stack || value);
-    const text = serialize(value);
-    return text === undefined ? StringCtor(value) : text;
+    if (value instanceof ErrorCtor) return describeThrown(value);
+    try {
+      const text = serialize(value);
+      return text === undefined ? StringCtor(value) : text;
+    } catch {
+      return '[unprintable value]';
+    }
   };
   const logger = (level) => (...values) => {
     const parts = [];
     for (let index = 0; index < values.length; index += 1) apply(push, parts, [format(values[index])]);
     const text = apply(join, parts, [' ']);
-    host.log(level, text.length > logLimit ? apply(slice, text, [0, logLimit]) : text, text.length);
+    host.log(level, clip(text, logLimit), text.length);
   };
   const console = freeze({
     log: logger('log'),
@@ -160,6 +187,24 @@ const PRELUDE = String.raw`(() => {
   });
   const searchTools = async (query, limit) => decode(await host.lookup('search', encode([query, limit])));
   const describeTool = async (server, tool) => decode(await host.lookup('describe', encode([server, tool])));
+
+  host.expose(async (script) => {
+    let value;
+    try {
+      value = await script();
+    } catch (error) {
+      return 'E' + describeThrown(error);
+    }
+    let text;
+    try {
+      text = serialize(value);
+    } catch (error) {
+      return 'T[unserializable result: ' + clip(StringCtor(error && error.message), 200) + ']';
+    }
+    if (text === undefined) return 'U';
+    return text.length > resultLimit ? 'T' + cutMiddle(text, resultLimit) : 'J' + text;
+  });
+
   const globals = { call, mcp, console, searchTools, describeTool };
   for (const name in globals) {
     defineProperty(globalThis, name, { value: globals[name], writable: false, enumerable: false, configurable: false });
@@ -167,14 +212,14 @@ const PRELUDE = String.raw`(() => {
 })();`;
 
 // A fresh WebAssembly instance per run: nothing a script does outlives it, and a script that
-// exhausts its instance cannot affect the next one.
+// exhausts its instance cannot affect the next one. Run it in a worker (code-sandbox-runner.ts) so
+// a script that blocks or wedges the instance cannot hold up the process that serves clients.
 export async function runSandboxedScript(
   code: string,
   host: SandboxHost,
   limits: SandboxLimits
 ): Promise<SandboxOutcome> {
-  const startedAt = Date.now();
-  const deadline = startedAt + limits.timeoutMs;
+  const deadline = Date.now() + limits.timeoutMs;
   const logs: SandboxLogEntry[] = [];
   let droppedLogs = 0;
   let logChars = 0;
@@ -187,7 +232,6 @@ export async function runSandboxedScript(
   runtime.setMemoryLimit(limits.memoryBytes);
   runtime.setMaxStackSize(MAX_STACK_BYTES);
   const context = runtime.newContext();
-
   const fatal = Promise.withResolvers<{ readonly fatal: string }>();
 
   const pump = () => {
@@ -200,23 +244,39 @@ export async function runSandboxedScript(
     }
   };
 
-  const settle = (deferred: ReturnType<QuickJSContext['newPromise']>, envelope: string) => {
-    if (finished || !context.alive) return;
-    const handle = context.newString(envelope);
-    deferred.resolve(handle);
-    handle.dispose();
-    deferred.dispose();
-    pump();
-  };
-
   // Reads a VM string only after checking its length, so a script cannot make the host copy more
-  // than the budget allows. Strings' length is an own, non-configurable property in the VM.
+  // than a budget allows. A string's length is an own, non-configurable property in the VM.
   const readString = (handle: QuickJSHandle, max: number): string | undefined => {
     if (context.typeof(handle) !== 'string') return undefined;
     const lengthHandle = context.getProp(handle, 'length');
     const length = context.getNumber(lengthHandle);
     lengthHandle.dispose();
     return length > max ? undefined : context.getString(handle);
+  };
+
+  const readThrown = (handle: QuickJSHandle): string => {
+    try {
+      if (context.typeof(handle) === 'string') {
+        return readString(handle, limits.maxResultChars) ?? 'Uncaught string longer than the result limit';
+      }
+      if (context.typeof(handle) !== 'object') {
+        return `Uncaught ${context.typeof(handle)}`;
+      }
+      const part = (key: string) => {
+        const value = context.getProp(handle, key);
+        try {
+          return readString(value, MAX_ERROR_PART_CHARS);
+        } finally {
+          value.dispose();
+        }
+      };
+      const message = part('message');
+      return classifyError(`${part('name') ?? 'Error'}: ${message ?? '(no message)'}`, part('stack'));
+    } catch (error) {
+      return error instanceof RangeError
+        ? SANDBOX_MESSAGES.stack
+        : 'The script failed with an error that could not be read.';
+    }
   };
 
   const takeTransfer = (handle: QuickJSHandle, what: string): string => {
@@ -233,8 +293,28 @@ export async function runSandboxedScript(
     return text;
   };
 
-  const bridgeCall = (work: () => Promise<unknown>): QuickJSHandle => {
+  const settle = (deferred: ReturnType<QuickJSContext['newPromise']>, envelope: string) => {
+    if (finished || !context.alive) return;
+    try {
+      const handle = context.newString(envelope);
+      deferred.resolve(handle);
+      handle.dispose();
+      deferred.dispose();
+    } catch (error) {
+      fatal.resolve({ fatal: describeHostFailure(error) });
+      return;
+    }
+    pump();
+  };
+
+  const bridgeCall = (prepare: () => () => Promise<unknown>): QuickJSHandle => {
     const deferred = context.newPromise();
+    let work: () => Promise<unknown>;
+    try {
+      work = prepare();
+    } catch (error) {
+      work = () => Promise.reject(error);
+    }
     void work().then(
       (value) => settle(deferred, JSON.stringify({ ok: true, value: value === undefined ? null : value })),
       (error: unknown) => settle(deferred, JSON.stringify({ ok: false, error: describeError(error) }))
@@ -242,93 +322,90 @@ export async function runSandboxedScript(
     return deferred.handle;
   };
 
+  const budgetCall = (): number => {
+    toolCalls += 1;
+    if (toolCalls > limits.maxToolCalls) {
+      throw new Error(`This script reached the limit of ${limits.maxToolCalls} tool calls and lookups.`);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error('The script ran out of time before this call.');
+    }
+    return remaining;
+  };
+
   const hostObject = context.newObject();
-  const catalogHandle = context.newString(JSON.stringify([...host.catalog.entries()]));
-  context.setProp(hostObject, 'catalog', catalogHandle);
-  catalogHandle.dispose();
-  const logLimitHandle = context.newNumber(limits.maxLogChars);
-  context.setProp(hostObject, 'logLimit', logLimitHandle);
-  logLimitHandle.dispose();
+  const setValue = (key: string, handle: QuickJSHandle) => {
+    context.setProp(hostObject, key, handle);
+    handle.dispose();
+  };
+  setValue('catalog', context.newString(JSON.stringify([...host.catalog.entries()])));
+  setValue('logLimit', context.newNumber(limits.maxLogChars));
+  setValue('resultLimit', context.newNumber(limits.maxResultChars));
 
-  const callFn = context.newFunction('call', (serverHandle, toolHandle, argsHandle) => {
-    const server = readString(serverHandle, MAX_NAME_CHARS);
-    const tool = readString(toolHandle, MAX_NAME_CHARS);
-    let argsText: string | undefined;
-    let argsError: unknown;
-    try {
-      argsText = takeTransfer(argsHandle, 'tool arguments');
-    } catch (error) {
-      argsError = error;
-    }
-    return bridgeCall(async () => {
-      if (server === undefined || tool === undefined || !host.catalog.get(server)?.includes(tool)) {
-        throw new Error(`Unknown tool '${server ?? '?'}.${tool ?? '?'}'.`);
-      }
-      if (argsError !== undefined || argsText === undefined) throw argsError;
-      const args = JSON.parse(argsText) as unknown;
-      if (!isPlainRecord(args)) {
-        throw new Error('Tool arguments must be a plain object.');
-      }
-      toolCalls += 1;
-      if (toolCalls > limits.maxToolCalls) {
-        throw new Error(`This script reached the limit of ${limits.maxToolCalls} tool calls.`);
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error('The script ran out of time before this tool call.');
-      }
-      return await host.callTool(server, tool, args, remaining);
-    });
-  });
-  context.setProp(hostObject, 'call', callFn);
-  callFn.dispose();
+  setValue(
+    'call',
+    context.newFunction('call', (serverHandle, toolHandle, argsHandle) =>
+      bridgeCall(() => {
+        const server = readString(serverHandle, MAX_NAME_CHARS);
+        const tool = readString(toolHandle, MAX_NAME_CHARS);
+        if (server === undefined || tool === undefined || !host.catalog.get(server)?.includes(tool)) {
+          throw new Error(`Unknown tool '${server ?? '?'}.${tool ?? '?'}'.`);
+        }
+        const args = JSON.parse(takeTransfer(argsHandle, 'tool arguments')) as unknown;
+        if (!isPlainRecord(args)) {
+          throw new Error('Tool arguments must be a plain object.');
+        }
+        const remaining = budgetCall();
+        return () => host.callTool(server, tool, args, remaining);
+      })
+    )
+  );
 
-  const lookupFn = context.newFunction('lookup', (kindHandle, argsHandle) => {
-    const kind = readString(kindHandle, MAX_NAME_CHARS) === 'describe' ? 'describe' : 'search';
-    let argsText: string | undefined;
-    let argsError: unknown;
-    try {
-      argsText = takeTransfer(argsHandle, `${kind === 'search' ? 'searchTools' : 'describeTool'} arguments`);
-    } catch (error) {
-      argsError = error;
-    }
-    return bridgeCall(async () => {
-      if (!host.lookup) throw new Error(`${kind === 'search' ? 'searchTools' : 'describeTool'} is not available.`);
-      if (argsError !== undefined || argsText === undefined) throw argsError;
-      const args = JSON.parse(argsText) as unknown;
-      return await host.lookup(kind, Array.isArray(args) ? args : []);
-    });
-  });
-  context.setProp(hostObject, 'lookup', lookupFn);
-  lookupFn.dispose();
+  setValue(
+    'lookup',
+    context.newFunction('lookup', (kindHandle, argsHandle) =>
+      bridgeCall(() => {
+        const kind = readString(kindHandle, 16) === 'describe' ? 'describe' : 'search';
+        const label = kind === 'search' ? 'searchTools' : 'describeTool';
+        if (!host.lookup) throw new Error(`${label} is not available.`);
+        const lookup = host.lookup.bind(host);
+        const args = JSON.parse(takeTransfer(argsHandle, `${label} arguments`)) as unknown;
+        const remaining = budgetCall();
+        return () => lookup(kind, Array.isArray(args) ? args : [], remaining);
+      })
+    )
+  );
 
-  const logFn = context.newFunction('log', (levelHandle, textHandle, fullLengthHandle) => {
-    const remaining = limits.maxLogChars - logChars;
-    const fullLength = context.typeof(fullLengthHandle) === 'number' ? context.getNumber(fullLengthHandle) : 0;
-    const text =
-      logs.length < MAX_LOG_ENTRIES && remaining > 0 ? readString(textHandle, limits.maxLogChars) : undefined;
-    if (text === undefined) {
-      droppedLogs += 1;
-      return;
-    }
-    const kept = text.length > remaining ? text.slice(0, remaining) : text;
-    logChars += kept.length;
-    const level = readString(levelHandle, 16) ?? 'log';
-    const cut = Math.max(fullLength, text.length) - kept.length;
-    logs.push({
-      level: isLogLevel(level) ? level : 'log',
-      text: cut > 0 ? `${kept}…[${cut} characters cut]` : kept,
-    });
-  });
-  context.setProp(hostObject, 'log', logFn);
-  logFn.dispose();
+  setValue(
+    'log',
+    context.newFunction('log', (levelHandle, textHandle, fullLengthHandle) => {
+      const remaining = limits.maxLogChars - logChars;
+      const fullLength = context.typeof(fullLengthHandle) === 'number' ? context.getNumber(fullLengthHandle) : 0;
+      const text =
+        logs.length < MAX_LOG_ENTRIES && remaining > 0 ? readString(textHandle, limits.maxLogChars) : undefined;
+      if (text === undefined) {
+        droppedLogs += 1;
+        return;
+      }
+      const kept = text.length > remaining ? text.slice(0, remaining) : text;
+      logChars += kept.length;
+      const level = readString(levelHandle, 16) ?? 'log';
+      const cut = Math.max(fullLength, text.length) - kept.length;
+      logs.push({
+        level: isLogLevel(level) ? level : 'log',
+        text: cut > 0 ? `${kept}…[${cut} characters cut]` : kept,
+      });
+    })
+  );
 
-  let serializer: QuickJSHandle | undefined;
-  const exposeFn = context.newFunction('expose', (fnHandle) => {
-    serializer ??= fnHandle.dup();
-  });
-  context.setProp(hostObject, 'expose', exposeFn);
-  exposeFn.dispose();
+  let finishScript: QuickJSHandle | undefined;
+  setValue(
+    'expose',
+    context.newFunction('expose', (fnHandle) => {
+      finishScript ??= fnHandle.dup();
+    })
+  );
 
   context.setProp(context.global, '__mcporterHost', hostObject);
   hostObject.dispose();
@@ -342,31 +419,43 @@ export async function runSandboxedScript(
     // the context by hand would abort the instance if a timed-out tool call still holds a promise.
     return outcome;
   };
+  const fail = (error: string) => finish({ ok: false, error, logs, toolCalls });
 
   const prelude = context.evalCode(PRELUDE, 'mcporter-prelude.js');
   if (prelude.error) {
-    const error = describeVmError(context.dump(prelude.error));
+    const error = readThrown(prelude.error);
     prelude.error.dispose();
-    return finish({ ok: false, error: `Sandbox setup failed: ${error}`, logs, toolCalls });
+    return fail(`Sandbox setup failed: ${error}`);
   }
   prelude.value.dispose();
+  if (!finishScript) {
+    return fail('Sandbox setup failed: the result reader is missing.');
+  }
 
-  // Keep the script on the wrapper's first line so error line numbers match what was sent.
   runtime.setInterruptHandler(shouldInterruptAfterDeadline(deadline));
-  let evaluated: ReturnType<QuickJSContext['evalCode']>;
+  let started: QuickJSHandle;
   try {
-    evaluated = context.evalCode(`(async () => {${code}\n})()`, 'script.js');
+    // Keep the script on the wrapper's first line so error line numbers match what was sent.
+    const evaluated = context.evalCode(`(async () => {${code}\n})`, 'script.js');
+    if (evaluated.error) {
+      const error = readThrown(evaluated.error);
+      evaluated.error.dispose();
+      return fail(error);
+    }
+    const called = context.callFunction(finishScript, context.undefined, evaluated.value);
+    evaluated.value.dispose();
+    if (called.error) {
+      const error = readThrown(called.error);
+      called.error.dispose();
+      return fail(error);
+    }
+    started = called.value;
   } catch (error) {
-    return finish({ ok: false, error: describeHostFailure(error), logs, toolCalls });
-  }
-  if (evaluated.error) {
-    const error = describeVmError(context.dump(evaluated.error));
-    evaluated.error.dispose();
-    return finish({ ok: false, error, logs, toolCalls });
+    return fail(describeHostFailure(error));
   }
 
-  const resultPromise = context.resolvePromise(evaluated.value);
-  evaluated.value.dispose();
+  const resultPromise = context.resolvePromise(started);
+  started.dispose();
   pump();
 
   let timer: NodeJS.Timeout | undefined;
@@ -376,90 +465,62 @@ export async function runSandboxedScript(
   try {
     const settled = await Promise.race([resultPromise, timeout, fatal.promise]);
     if (settled === 'timeout') {
-      return finish({
-        ok: false,
-        error: `The script did not finish within ${limits.timeoutMs} ms. Tool calls it started may still complete on their servers.`,
-        logs,
-        toolCalls,
-      });
+      return fail(
+        `The script did not finish within ${limits.timeoutMs} ms. Tool calls it started may still complete on their servers.`
+      );
     }
     if ('fatal' in settled) {
-      return finish({ ok: false, error: settled.fatal, logs, toolCalls });
+      return fail(settled.fatal);
     }
     if (settled.error) {
-      const error = describeVmError(context.dump(settled.error));
+      const error = readThrown(settled.error);
       settled.error.dispose();
-      return finish({ ok: false, error, logs, toolCalls });
+      return fail(error);
     }
-    const value = readResultValue(context, serializer, settled.value, limits.maxResultChars);
+    const envelope = readString(settled.value, limits.maxResultChars + 200);
     settled.value.dispose();
-    return finish({ ok: true, value, logs, toolCalls });
+    return readEnvelope(envelope, logs, toolCalls, finish);
   } catch (error) {
-    return finish({ ok: false, error: describeError(error), logs, toolCalls });
+    return fail(describeHostFailure(error));
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-function readResultValue(
-  context: QuickJSContext,
-  serializer: QuickJSHandle | undefined,
-  handle: QuickJSHandle,
-  maxChars: number
-): unknown {
-  if (context.typeof(handle) === 'undefined') {
-    return undefined;
+function readEnvelope(
+  envelope: string | undefined,
+  logs: SandboxLogEntry[],
+  toolCalls: number,
+  finish: (outcome: SandboxOutcome) => SandboxOutcome
+): SandboxOutcome {
+  if (envelope === undefined) {
+    return finish({ ok: false, error: 'The script result could not be read.', logs, toolCalls });
   }
-  if (!serializer) {
-    return '[unreadable result: the sandbox serializer is missing]';
-  }
-  const serialized = context.callFunction(serializer, context.undefined, handle);
-  if (serialized.error) {
-    const error = describeVmError(context.dump(serialized.error));
-    serialized.error.dispose();
-    return `[unserializable result: ${error}]`;
-  }
-  try {
-    if (context.typeof(serialized.value) !== 'string') {
-      return undefined;
+  const body = envelope.slice(1);
+  switch (envelope[0]) {
+    case 'U':
+      return finish({ ok: true, value: undefined, logs, toolCalls });
+    case 'J':
+      return finish({ ok: true, value: JSON.parse(body) as unknown, logs, toolCalls });
+    case 'T':
+      return finish({ ok: true, value: body, logs, toolCalls });
+    default: {
+      const [head = '', ...stack] = body.split('\n');
+      return finish({ ok: false, error: classifyError(head, stack.join('\n')), logs, toolCalls });
     }
-    const lengthHandle = context.getProp(serialized.value, 'length');
-    const length = context.getNumber(lengthHandle);
-    lengthHandle.dispose();
-    if (length > maxChars) {
-      return `[result not shown: ${length} characters of JSON, over the ${maxChars}-character limit. Return less, or filter in the script.]`;
-    }
-    return JSON.parse(context.getString(serialized.value)) as unknown;
-  } finally {
-    serialized.value.dispose();
   }
 }
 
-function describeVmError(dumped: unknown): string {
-  if (dumped && typeof dumped === 'object') {
-    const record = dumped as { name?: unknown; message?: unknown; stack?: unknown };
-    const head =
-      typeof record.message === 'string'
-        ? `${typeof record.name === 'string' ? record.name : 'Error'}: ${record.message}`
-        : JSON.stringify(dumped);
-    const stack = typeof record.stack === 'string' ? record.stack.trim() : '';
-    if (head.includes('interrupted')) {
-      return 'The script was stopped: it ran past its time limit.';
-    }
-    if (record.message === 'stack overflow') {
-      return STACK_OVERFLOW;
-    }
-    return stack ? `${head}\n${stack}` : head;
-  }
-  const text = String(dumped);
-  if (text.includes('out of memory')) {
-    return 'The script was stopped: it ran out of memory.';
-  }
-  return text;
+function classifyError(head: string, stack: string | undefined): string {
+  if (/^InternalError: interrupted\b/.test(head)) return SANDBOX_MESSAGES.time;
+  if (/^InternalError: out of memory\b/.test(head)) return SANDBOX_MESSAGES.memory;
+  if (/^InternalError: stack overflow\b/.test(head)) return SANDBOX_MESSAGES.stack;
+  const trimmed = stack?.trim();
+  return trimmed ? `${head}\n${trimmed}` : head;
 }
 
 function describeHostFailure(error: unknown): string {
-  return error instanceof RangeError ? STACK_OVERFLOW : `The sandbox failed: ${describeError(error)}`;
+  return error instanceof RangeError ? SANDBOX_MESSAGES.stack : `The sandbox failed: ${describeError(error)}`;
 }
 
 function describeError(error: unknown): string {

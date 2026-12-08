@@ -3,7 +3,8 @@ import { extractOptions } from './cli/generate/tools.js';
 import { chooseClosestIdentifier } from './cli/identifier-helpers.js';
 import { resolveListTimeout } from './cli/timeouts.js';
 import { formatParameterObjectType } from './cli/list-signature.js';
-import { runSandboxedScript, type SandboxLimits, type SandboxOutcome } from './code-sandbox.js';
+import type { SandboxLimits, SandboxOutcome } from './code-sandbox.js';
+import { createScriptSlots, runScriptInWorker, type ScriptSlots } from './code-sandbox-runner.js';
 import type { ServerDefinition } from './config.js';
 import type { Runtime, ServerToolInfo } from './runtime.js';
 
@@ -21,6 +22,7 @@ export interface CodeModeOptions {
 
 export interface CodeModeLimits extends Omit<SandboxLimits, 'maxLogChars' | 'maxResultChars'> {
   readonly maxOutputChars: number;
+  readonly maxConcurrentScripts: number;
 }
 
 export interface CodeModeTools {
@@ -48,6 +50,10 @@ export interface ToolSearchHit {
 }
 
 const DEFAULT_SEARCH_LIMIT = 10;
+const MAX_QUERY_CHARS = 500;
+const MAX_QUERY_TERMS = 24;
+const MAX_SUGGESTED_NAME_CHARS = 256;
+const MAX_PRETTY_DEPTH = 24;
 const MAX_SEARCH_LIMIT = 50;
 const SUMMARY_CHARS = 160;
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -63,12 +69,14 @@ export function resolveCodeModeLimits(
     maxOutputChars: overrides.maxOutputChars ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS) ?? 24_000,
     maxTransferChars:
       overrides.maxTransferChars ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TRANSFER_MB) ?? 16) * 1024 * 1024,
+    maxConcurrentScripts: overrides.maxConcurrentScripts ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_CONCURRENT) ?? 4,
   };
 }
 
 export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
   const limits = resolveCodeModeLimits(options.limits);
-  const catalogs = new CatalogCache(options.runtime, options.servers);
+  const store = storeFor(options.runtime, limits);
+  const catalogs = new CatalogCache(options.runtime, options.servers, store);
   const loadCatalog = (budgetMs = limits.timeoutMs) => catalogs.load(budgetMs);
 
   return {
@@ -86,12 +94,14 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
           const catalog = await loadCatalog();
           const query = typeof args.query === 'string' ? args.query : '';
           const limit = typeof args.limit === 'number' ? args.limit : undefined;
-          return textResult(renderSearch(catalog, query, limit));
+          return textResult(truncateMiddle(renderSearch(catalog, query, limit), limits.maxOutputChars));
         }
         case CODE_MODE_TOOL_NAMES.describe: {
           const catalog = await loadCatalog();
           const described = describeEntry(catalog, stringArg(args.server), stringArg(args.tool));
-          return 'error' in described ? textResult(described.error, true) : textResult(described.text);
+          return 'error' in described
+            ? textResult(described.error, true)
+            : textResult(truncateMiddle(described.text, limits.maxOutputChars));
         }
         case CODE_MODE_TOOL_NAMES.execute: {
           if (typeof args.code !== 'string' || args.code.trim() === '') {
@@ -100,7 +110,7 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
           const startedAt = Date.now();
           const catalog = await loadCatalog();
           const remainingMs = Math.max(1, limits.timeoutMs - (Date.now() - startedAt));
-          const outcome = await executeScript(options.runtime, catalog, args.code, {
+          const outcome = await executeScript(options.runtime, catalog, args.code, store.slots, {
             ...limits,
             timeoutMs: remainingMs,
           });
@@ -123,17 +133,41 @@ const LISTING_TTL_MS = 60_000;
 const FAILED_LISTING_TTL_MS = 30_000;
 const LISTING_SHARE_OF_BUDGET = 0.25;
 
+interface CodeModeStore {
+  readonly settled: Map<string, ServerListing>;
+  readonly pending: Map<string, Promise<ServerListing>>;
+  readonly slots: ScriptSlots;
+}
+
+// The HTTP bridge builds a new MCP server, and so new code-mode tools, for every request. Listings
+// and the running-script limit belong to the runtime instead, so they hold across requests and
+// across the /mcp and /mcp/<server> endpoints that share it.
+const stores = new WeakMap<object, CodeModeStore>();
+
+function storeFor(runtime: CodeModeOptions['runtime'], limits: CodeModeLimits): CodeModeStore {
+  let store = stores.get(runtime);
+  if (!store) {
+    store = { settled: new Map(), pending: new Map(), slots: createScriptSlots(limits.maxConcurrentScripts) };
+    stores.set(runtime, store);
+  }
+  return store;
+}
+
 // Every code-mode call needs the served catalog. Listings are cached, shared while in flight, and
 // waited on for at most a quarter of the caller's budget, so one stalled or failing server neither
-// holds every call open nor uses up a script's time; a slow refresh falls back to the last listing.
+// holds every call open nor uses up a script's time; a slow or failed refresh keeps the last listing.
 class CatalogCache {
-  private readonly settled = new Map<string, ServerListing>();
-  private readonly pending = new Map<string, Promise<ServerListing>>();
+  private readonly settled: Map<string, ServerListing>;
+  private readonly pending: Map<string, Promise<ServerListing>>;
 
   constructor(
     private readonly runtime: CodeModeOptions['runtime'],
-    private readonly servers: CodeModeOptions['servers']
-  ) {}
+    private readonly servers: CodeModeOptions['servers'],
+    store: CodeModeStore
+  ) {
+    this.settled = store.settled;
+    this.pending = store.pending;
+  }
 
   async load(budgetMs: number): Promise<Catalog> {
     const waitMs = Math.max(1, Math.floor(budgetMs * LISTING_SHARE_OF_BUDGET));
@@ -172,7 +206,10 @@ class CatalogCache {
     try {
       return await withTimeout(inflight, waitMs, `listing its tools is taking longer than ${waitMs} ms`);
     } catch (error) {
-      return cached?.tools ? cached : { at: Date.now(), error: describeError(error) };
+      if (cached?.tools) return cached;
+      const slow: ServerListing = { at: Date.now(), error: describeError(error) };
+      if (this.pending.has(served.name)) this.settled.set(served.name, slow);
+      return slow;
     }
   }
 
@@ -187,8 +224,14 @@ class CatalogCache {
       )) as ServerToolInfo[];
       listing = { at: Date.now(), tools };
     } catch (error) {
-      console.warn(`[mcporter] serve: skipping tools from '${served.name}': ${describeError(error)}`);
-      listing = { at: Date.now(), error: describeError(error) };
+      const previous = this.settled.get(served.name);
+      if (previous?.tools) {
+        console.warn(`[mcporter] serve: keeping the last tool listing for '${served.name}': ${describeError(error)}`);
+        listing = { at: Date.now() - (LISTING_TTL_MS - FAILED_LISTING_TTL_MS), tools: previous.tools };
+      } else {
+        console.warn(`[mcporter] serve: skipping tools from '${served.name}': ${describeError(error)}`);
+        listing = { at: Date.now(), error: describeError(error) };
+      }
     }
     this.settled.set(served.name, listing);
     this.pending.delete(served.name);
@@ -211,7 +254,7 @@ function codeModeToolDefinitions(catalog: Catalog): Tool[] {
       description: [
         `Find tools across the served MCP servers by words from their name or description. Servers (tool count): ${serverList}.${unavailable}`,
         `Each hit is a call signature for ${CODE_MODE_TOOL_NAMES.execute}, e.g. mcp.server.tool(args: { query: string; limit?: number }), and a one-line summary.`,
-        `An empty query lists every tool.`,
+        `An empty query lists every tool, up to the output limit.`,
       ].join(' '),
       inputSchema: {
         type: 'object',
@@ -274,6 +317,7 @@ async function executeScript(
   runtime: CodeModeOptions['runtime'],
   catalog: Catalog,
   code: string,
+  slots: ScriptSlots,
   limits: CodeModeLimits
 ): Promise<SandboxOutcome> {
   const toolNames = new Map<string, string[]>();
@@ -282,7 +326,7 @@ async function executeScript(
     if (names) names.push(entry.tool.name);
     else toolNames.set(entry.server, [entry.tool.name]);
   }
-  return await runSandboxedScript(
+  return await runScriptInWorker(
     code,
     {
       catalog: toolNames,
@@ -305,18 +349,24 @@ async function executeScript(
         return described.data;
       },
     },
-    { ...limits, maxLogChars: limits.maxOutputChars, maxResultChars: limits.maxTransferChars }
+    { ...limits, maxLogChars: limits.maxOutputChars, maxResultChars: limits.maxOutputChars },
+    slots
   );
 }
 
-export function searchCatalog(catalog: Catalog, query: string, limit = DEFAULT_SEARCH_LIMIT): ToolSearchHit[] {
-  const max = Math.min(Math.max(1, Math.floor(limit)), MAX_SEARCH_LIMIT);
-  const terms = tokenize(query);
+export function searchCatalog(catalog: Catalog, query: string, limit?: number): ToolSearchHit[] {
+  const terms = tokenize(query.slice(0, MAX_QUERY_CHARS)).slice(0, MAX_QUERY_TERMS);
+  const max =
+    limit === undefined || !Number.isFinite(limit)
+      ? terms.length === 0
+        ? catalog.entries.length
+        : DEFAULT_SEARCH_LIMIT
+      : Math.min(Math.max(1, Math.floor(limit)), terms.length === 0 ? catalog.entries.length : MAX_SEARCH_LIMIT);
   const scored = catalog.entries
     .map((entry) => ({ entry, score: terms.length === 0 ? 1 : scoreEntry(entry, terms) }))
     .filter((candidate) => candidate.score > 0)
     .toSorted((first, second) => second.score - first.score);
-  return scored.slice(0, terms.length === 0 ? catalog.entries.length : max).map(({ entry }) => ({
+  return scored.slice(0, max).map(({ entry }) => ({
     server: entry.server,
     tool: entry.tool.name,
     signature: entry.signature,
@@ -360,7 +410,7 @@ function renderSearch(catalog: Catalog, query: string, limit: number | undefined
     );
   }
   if (hits.length === 0) {
-    return [`No tools match "${query}".`, ...lines].join('\n');
+    return [`No tools match "${query.slice(0, MAX_QUERY_CHARS)}".`, ...lines].join('\n');
   }
   return lines.join('\n');
 }
@@ -373,16 +423,23 @@ function describeEntry(
   const serverEntries = catalog.entries.filter((entry) => entry.server === server);
   if (serverEntries.length === 0) {
     const servers = [...new Set(catalog.entries.map((entry) => entry.server))];
-    const guess = chooseClosestIdentifier(server, servers);
-    return { error: `No server '${server}' is served here.${guess ? ` Did you mean '${guess.value}'?` : ''}` };
+    const guess = server.length <= MAX_SUGGESTED_NAME_CHARS ? chooseClosestIdentifier(server, servers) : undefined;
+    return {
+      error: `No server '${server.slice(0, MAX_SUGGESTED_NAME_CHARS)}' is served here.${guess ? ` Did you mean '${guess.value}'?` : ''}`,
+    };
   }
   const entry = serverEntries.find((candidate) => candidate.tool.name === tool);
   if (!entry) {
-    const guess = chooseClosestIdentifier(
-      tool,
-      serverEntries.map((candidate) => candidate.tool.name)
-    );
-    return { error: `Server '${server}' has no tool '${tool}'.${guess ? ` Did you mean '${guess.value}'?` : ''}` };
+    const guess =
+      tool.length <= MAX_SUGGESTED_NAME_CHARS
+        ? chooseClosestIdentifier(
+            tool,
+            serverEntries.map((candidate) => candidate.tool.name)
+          )
+        : undefined;
+    return {
+      error: `Server '${server}' has no tool '${tool.slice(0, MAX_SUGGESTED_NAME_CHARS)}'.${guess ? ` Did you mean '${guess.value}'?` : ''}`,
+    };
   }
   const data = {
     server: entry.server,
@@ -466,17 +523,31 @@ export function renderOutcome(outcome: SandboxOutcome, maxChars: number): CallTo
     );
   }
   if (outcome.ok) {
-    sections.push(`Result:\n${formatValue(outcome.value)}`);
+    sections.push(`Result:\n${formatValue(outcome.value, maxChars)}`);
   } else {
     sections.push(`Error:\n${outcome.error}`);
   }
   return textResult(truncateMiddle(sections.join('\n\n'), maxChars), !outcome.ok);
 }
 
-function formatValue(value: unknown): string {
+function formatValue(value: unknown, maxChars: number): string {
   if (value === undefined) return 'undefined (the script returned nothing)';
   if (typeof value === 'string') return value;
-  return JSON.stringify(value, null, 2);
+  const compact = JSON.stringify(value);
+  // Indenting deep nesting grows quadratically, so only small, shallow values are pretty-printed.
+  return compact.length <= maxChars && depthOf(value, MAX_PRETTY_DEPTH) <= MAX_PRETTY_DEPTH
+    ? JSON.stringify(value, null, 2)
+    : compact;
+}
+
+function depthOf(value: unknown, stopAt: number, depth = 0): number {
+  if (depth > stopAt || value === null || typeof value !== 'object') return depth;
+  let deepest = depth;
+  for (const child of Object.values(value)) {
+    deepest = Math.max(deepest, depthOf(child, stopAt, depth + 1));
+    if (deepest > stopAt) break;
+  }
+  return deepest;
 }
 
 function cutMarker(cut: number): string {
