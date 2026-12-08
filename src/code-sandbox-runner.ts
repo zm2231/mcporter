@@ -34,6 +34,9 @@ export async function runScriptInWorker(
     };
   }
   try {
+    if (deadline - Date.now() <= 0) {
+      return failed(`Nothing ran: no slot was free before the ${limits.timeoutMs} ms limit passed.`);
+    }
     return await runInWorker(code, host, limits, deadline);
   } finally {
     release(slots);

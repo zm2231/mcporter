@@ -636,8 +636,19 @@ describe('code-mode helpers', () => {
     expect(convert({ toolResult: 42 })).toEqual({ kind: 'value', value: 42 });
     expect(() => convert({ isError: true, content: [{ type: 'text', text: 'nope' }] })).toThrow('x failed: nope');
     expect(() => convert({ content: [{ type: 'text', text: 'y'.repeat(1_001) }] })).toThrow(
-      'x returned 1001 characters of text, more than a script'
+      'x returned a result larger than the 1000-character limit'
     );
+    expect(convert({ content: [{ type: 'text', text: `${' '.repeat(70)}{"id":1}${' '.repeat(70)}` }] })).toMatchObject({
+      kind: 'json',
+    });
+    expect(convert({ structuredContent: { id: 1 }, content: [{ type: 'text', text: 'y'.repeat(5_000) }] })).toEqual({
+      kind: 'value',
+      value: { id: 1 },
+    });
+    expect(() => convert({ structuredContent: { rows: Array.from({ length: 100 }, (_, id) => ({ id })) } })).toThrow(
+      'x returned a result larger than the 125-character limit'
+    );
+    expect(() => convert({ toolResult: 'z'.repeat(300) })).toThrow('125-character limit');
   });
 
   it('parses JSON tool text inside the sandbox, and keeps invalid JSON as text', async () => {
@@ -666,6 +677,23 @@ describe('code-mode helpers', () => {
     for (const limit of [1, 10, 50, 80, 81, 120]) {
       expect(truncateMiddle(text, limit).length).toBeLessThanOrEqual(limit);
     }
+  });
+
+  it('keeps the memory setting within what WebAssembly can address', async () => {
+    expect(resolveCodeModeLimits({}, { MCPORTER_CODE_MODE_MEMORY_MB: '4096' }).memoryBytes).toBe(1_000 * 1024 * 1024);
+    const outcome = await runSandboxedScript(
+      'return 1;',
+      { catalog: new Map(), callTool: vi.fn() },
+      {
+        timeoutMs: 2_000,
+        memoryBytes: 4_096 * 1024 * 1024,
+        maxToolCalls: 1,
+        maxLogChars: 100,
+        maxTransferChars: 100,
+        maxResultChars: 100,
+      }
+    );
+    expect(outcome).toMatchObject({ ok: true, value: 1 });
   });
 
   it('reads limits from the environment', () => {
@@ -983,6 +1011,45 @@ describe('code-mode work on the serving thread', () => {
     }
   });
 
+  it('refuses a large structured tool result after bounded work on the serving thread', async () => {
+    const rows = Array.from({ length: 1_000_000 }, (_, id) => ({ id, name: 'x' }));
+    const runtime = {
+      listTools: vi.fn(async () => [{ name: 'dump', inputSchema: { type: 'object', properties: {} } }]),
+      callTool: vi.fn(async () => ({ content: [], structuredContent: { rows } })),
+    };
+    const bridge = createBridgeServer({
+      runtime,
+      definitions: [keepAlive('healthy')],
+      servers: ['healthy'],
+      codeMode: true,
+      codeModeLimits: { timeoutMs: 10_000 },
+    });
+    const client = new Client({ name: 'code-mode-structured', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([bridge.connect(serverTransport), client.connect(clientTransport)]);
+    let last = performance.now();
+    let worstGap = 0;
+    const interval = setInterval(() => {
+      const now = performance.now();
+      worstGap = Math.max(worstGap, now - last);
+      last = now;
+    }, 10);
+    try {
+      const result = (await client.callTool({
+        name: 'execute',
+        arguments: {
+          code: `try { await mcp.healthy.dump(); return 'got it'; } catch (error) { return error.message; }`,
+        },
+      })) as { content: { text: string }[] };
+      expect(result.content[0]?.text).toContain('returned a result larger than the');
+      expect(worstGap).toBeLessThan(100);
+    } finally {
+      clearInterval(interval);
+      await client.close().catch(() => {});
+      await bridge.close().catch(() => {});
+    }
+  });
+
   it('refuses a tool result too large for the sandbox without parsing it on the serving thread', async () => {
     const big = JSON.stringify({
       rows: Array.from({ length: 600_000 }, (_, index) => ({ id: index, name: `row ${index}` })),
@@ -1016,7 +1083,7 @@ describe('code-mode work on the serving thread', () => {
           code: `try { await mcp.healthy.dump(); return 'got it'; } catch (error) { return error.message; }`,
         },
       })) as { content: { text: string }[] };
-      expect(result.content[0]?.text).toContain(`returned ${big.length} characters of text, more than a script`);
+      expect(result.content[0]?.text).toContain('returned a result larger than the');
       expect(worstGap).toBeLessThan(100);
     } finally {
       clearInterval(interval);

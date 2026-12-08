@@ -139,7 +139,7 @@ has not reported shortly after its time limit has its worker terminated.
 | Limit                                            | Default   | Environment variable                  |
 | ------------------------------------------------ | --------- | ------------------------------------- |
 | Wall-clock time per script                       | 120000 ms | `MCPORTER_CODE_MODE_TIMEOUT_MS`       |
-| Sandbox memory                                   | 64 MB     | `MCPORTER_CODE_MODE_MEMORY_MB`        |
+| Sandbox memory (at most 1000 MB)                 | 64 MB     | `MCPORTER_CODE_MODE_MEMORY_MB`        |
 | Tool calls and `searchTools`/`describeTool` uses | 200       | `MCPORTER_CODE_MODE_MAX_TOOL_CALLS`   |
 | Characters returned (result, logs, errors)       | 24000     | `MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS` |
 | Tool and lookup arguments sent per script        | 16 MB     | `MCPORTER_CODE_MODE_MAX_TRANSFER_MB`  |
@@ -151,9 +151,12 @@ the script has left as its timeout. A script that runs past its time is
 stopped, but tool calls it already started keep running on their servers.
 Results, errors and log lines are cut to the output limit inside the sandbox
 before the bridge reads them, and arguments past the transfer limit fail the
-call that sends them. A tool result whose text is longer than a quarter of the
-sandbox memory (in characters) fails the call that asked for it, and JSON text
-is parsed inside the script's worker, not on the bridge's thread. The sandbox's
+call that sends them. The value a script receives from one tool call is
+limited too: text to half the sandbox memory in characters, and structured
+content (or a mix of blocks) to an eighth of that, because the bridge copies it
+to the script's worker. Only the representation the script receives counts,
+and a larger one fails that call. JSON text is parsed inside the script's
+worker, not on the bridge's thread. The sandbox's
 WebAssembly memory is capped at twice its memory limit plus 32 MB, so a script
 that runs out of memory fails on its own and each running script stays within
 that bound.

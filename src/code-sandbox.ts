@@ -49,6 +49,8 @@ const MAX_ERROR_PART_CHARS = 4000;
 const WASM_PAGE_BYTES = 64 * 1024;
 const WASM_INITIAL_BYTES = 16 * 1024 * 1024;
 const WASM_OVERHEAD_BYTES = 32 * 1024 * 1024;
+const WASM_MAX_PAGES = 32_768;
+const MAX_SANDBOX_MEMORY_BYTES = Math.floor((WASM_MAX_PAGES * WASM_PAGE_BYTES - WASM_OVERHEAD_BYTES) / 2);
 
 export const SANDBOX_MESSAGES = {
   time: 'The script was stopped: it ran past its time limit.',
@@ -228,6 +230,20 @@ export async function runSandboxedScript(
   limits: SandboxLimits,
   deadline = Date.now() + limits.timeoutMs
 ): Promise<SandboxOutcome> {
+  const bounded = { ...limits, memoryBytes: Math.min(limits.memoryBytes, MAX_SANDBOX_MEMORY_BYTES) };
+  try {
+    return await runInSandbox(code, host, bounded, deadline);
+  } catch (error) {
+    return { ok: false, error: describeHostFailure(error), logs: [], toolCalls: 0 };
+  }
+}
+
+async function runInSandbox(
+  code: string,
+  host: SandboxHost,
+  limits: SandboxLimits,
+  deadline: number
+): Promise<SandboxOutcome> {
   const logs: SandboxLogEntry[] = [];
   let droppedLogs = 0;
   let logChars = 0;
@@ -239,7 +255,10 @@ export async function runSandboxedScript(
   // make quickjs-emscripten grow that memory without end. A fixed maximum turns that into a trap.
   const wasmMemory = new WebAssembly.Memory({
     initial: WASM_INITIAL_BYTES / WASM_PAGE_BYTES,
-    maximum: Math.ceil(Math.max(WASM_INITIAL_BYTES, limits.memoryBytes * 2 + WASM_OVERHEAD_BYTES) / WASM_PAGE_BYTES),
+    maximum: Math.min(
+      WASM_MAX_PAGES,
+      Math.ceil(Math.max(WASM_INITIAL_BYTES, limits.memoryBytes * 2 + WASM_OVERHEAD_BYTES) / WASM_PAGE_BYTES)
+    ),
   });
   const module = await newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmMemory }));
   const runtime = module.newRuntime();

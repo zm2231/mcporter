@@ -54,6 +54,11 @@ const MAX_QUERY_CHARS = 500;
 const MAX_QUERY_TERMS = 24;
 const MAX_SUGGESTED_NAME_CHARS = 256;
 const MAX_PRETTY_DEPTH = 24;
+// Structured values are cloned to the worker on the serving thread, which costs far more per
+// character than copying one string, so they get an eighth of the text allowance.
+const STRUCTURED_SHARE = 8;
+// The QuickJS module declares a 2 GiB memory maximum, and the sandbox reserves twice its limit plus overhead.
+const MAX_MEMORY_MB = 1_000;
 const MAX_SEARCH_LIMIT = 50;
 const SUMMARY_CHARS = 160;
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -64,7 +69,9 @@ export function resolveCodeModeLimits(
 ): CodeModeLimits {
   return {
     timeoutMs: overrides.timeoutMs ?? readPositiveInt(env.MCPORTER_CODE_MODE_TIMEOUT_MS) ?? 120_000,
-    memoryBytes: overrides.memoryBytes ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MEMORY_MB) ?? 64) * 1024 * 1024,
+    memoryBytes:
+      overrides.memoryBytes ??
+      Math.min(readPositiveInt(env.MCPORTER_CODE_MODE_MEMORY_MB) ?? 64, MAX_MEMORY_MB) * 1024 * 1024,
     maxToolCalls: overrides.maxToolCalls ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TOOL_CALLS) ?? 200,
     maxOutputChars: overrides.maxOutputChars ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS) ?? 24_000,
     maxTransferChars:
@@ -340,7 +347,7 @@ async function executeScript(
       catalog: toolNames,
       async callTool(server, tool, args, timeoutMs) {
         const result = await runtime.callTool(server, tool, { args, timeoutMs });
-        return toScriptValue(result, `${server}.${tool}`, Math.floor(limits.memoryBytes / 4));
+        return toScriptValue(result, `${server}.${tool}`, Math.floor(limits.memoryBytes / 2));
       },
       async lookup(kind, args) {
         if (kind === 'search') {
@@ -468,10 +475,10 @@ function describeEntry(
   return { text, data };
 }
 
-// Converts a tool result on the serving thread with work proportional to the number of blocks, not
-// their size: JSON text goes to the sandbox unparsed, and text a script could not hold is refused
-// before it is copied anywhere.
-export function toScriptValue(result: unknown, label: string, maxTextChars: number): ToolPayload {
+// Converts a tool result on the serving thread with work bounded by the limit, not by the result's
+// size: only the representation the script receives is measured, JSON text goes to the sandbox
+// unparsed, and anything past the limit is refused before it is cloned to the worker.
+export function toScriptValue(result: unknown, label: string, maxChars: number): ToolPayload {
   if (!result || typeof result !== 'object') {
     return asValue(result);
   }
@@ -483,37 +490,44 @@ export function toScriptValue(result: unknown, label: string, maxTextChars: numb
   };
   const blocks = Array.isArray(record.content) ? (record.content as Record<string, unknown>[]) : undefined;
   const texts = blocks?.filter((block) => block.type === 'text' && typeof block.text === 'string') ?? [];
-  const textChars = texts.reduce((total, block) => total + (block.text as string).length, 0);
   if (record.isError === true) {
     const message =
-      texts.map((block) => (block.text as string).slice(0, 4_000)).join('\n') || 'the tool reported an error';
+      texts
+        .slice(0, 20)
+        .map((block) => (block.text as string).slice(0, 4_000))
+        .join('\n') || 'the tool reported an error';
     throw new Error(`${label} failed: ${message}`);
   }
-  if (textChars > maxTextChars) {
-    throw new Error(
-      `${label} returned ${textChars} characters of text, more than a script's sandbox can hold (${maxTextChars}; raise MCPORTER_CODE_MODE_MEMORY_MB for more).`
+  const tooLarge = (limit: number) =>
+    new Error(
+      `${label} returned a result larger than the ${limit}-character limit on what a script receives from one tool call (set by MCPORTER_CODE_MODE_MEMORY_MB).`
     );
-  }
+  const structuredLimit = Math.floor(maxChars / STRUCTURED_SHARE);
+  const bounded = (value: unknown): ToolPayload => {
+    if (exceedsSize(value, structuredLimit)) throw tooLarge(structuredLimit);
+    return asValue(value);
+  };
   if (record.structuredContent !== undefined) {
-    return asValue(record.structuredContent);
+    return bounded(record.structuredContent);
   }
   if ('toolResult' in record && !blocks) {
-    return asValue(record.toolResult);
+    return bounded(record.toolResult);
   }
   if (!blocks) {
-    return asValue(result);
+    return bounded(result);
   }
   if (blocks.length === 0) {
     return asValue(null);
   }
-  if (texts.length === blocks.length) {
-    if (texts.length === 1) {
-      const text = texts[0]?.text as string;
-      return looksLikeJsonContainer(text) ? { kind: 'json', text } : asValue(text);
-    }
-    return asValue(texts.map((block) => block.text as string));
+  if (texts.length === blocks.length && texts.length === 1) {
+    const text = texts[0]?.text as string;
+    if (text.length > maxChars) throw tooLarge(maxChars);
+    return looksLikeJsonContainer(text) ? { kind: 'json', text } : asValue(text);
   }
-  return asValue(
+  if (texts.length === blocks.length) {
+    return bounded(texts.map((block) => block.text as string));
+  }
+  return bounded(
     blocks.map((block) => {
       if (block.type === 'text') return block.text;
       if ((block.type === 'image' || block.type === 'audio') && typeof block.data === 'string') {
@@ -524,15 +538,55 @@ export function toScriptValue(result: unknown, label: string, maxTextChars: numb
   );
 }
 
+// Walks at most `limit` units of the value (string characters, plus a few per key and entry), so
+// measuring a huge result costs no more than measuring one at the limit.
+function exceedsSize(value: unknown, limit: number): boolean {
+  let remaining = limit;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === 'string') {
+      remaining -= current.length + 2;
+    } else if (current !== null && typeof current === 'object') {
+      remaining -= 2;
+      if (Array.isArray(current)) {
+        for (const item of current) {
+          remaining -= 1;
+          if (remaining < 0) return true;
+          stack.push(item);
+        }
+      } else {
+        for (const key in current) {
+          if (!Object.hasOwn(current, key)) continue;
+          remaining -= key.length + 4;
+          if (remaining < 0) return true;
+          stack.push((current as Record<string, unknown>)[key]);
+        }
+      }
+    } else {
+      remaining -= 8;
+    }
+    if (remaining < 0) return true;
+  }
+  return false;
+}
+
 function asValue(inner: unknown): ToolPayload {
   return { kind: 'value', value: inner };
 }
 
 function looksLikeJsonContainer(text: string): boolean {
-  const match = /^\s*([[{])/.exec(text.slice(0, 64));
-  if (!match) return false;
-  const close = match[1] === '{' ? '}' : ']';
-  return /([\]}])\s*$/.exec(text.slice(-64))?.[1] === close;
+  let start = 0;
+  while (start < text.length && isJsonWhitespace(text.charCodeAt(start))) start += 1;
+  let end = text.length - 1;
+  while (end > start && isJsonWhitespace(text.charCodeAt(end))) end -= 1;
+  const open = text[start];
+  const close = text[end];
+  return (open === '{' && close === '}') || (open === '[' && close === ']');
+}
+
+function isJsonWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
 }
 
 export function renderOutcome(outcome: SandboxOutcome, maxChars: number): CallToolResult {
