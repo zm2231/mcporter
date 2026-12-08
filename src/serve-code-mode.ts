@@ -1,8 +1,10 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
 import { extractOptions } from './cli/generate/tools.js';
 import { chooseClosestIdentifier } from './cli/identifier-helpers.js';
+import { resolveListTimeout } from './cli/timeouts.js';
 import { formatParameterObjectType } from './cli/list-signature.js';
 import { runSandboxedScript, type SandboxLimits, type SandboxOutcome } from './code-sandbox.js';
+import type { ServerDefinition } from './config.js';
 import type { Runtime, ServerToolInfo } from './runtime.js';
 
 export const CODE_MODE_TOOL_NAMES = {
@@ -13,11 +15,11 @@ export const CODE_MODE_TOOL_NAMES = {
 
 export interface CodeModeOptions {
   readonly runtime: Pick<Runtime, 'listTools' | 'callTool'>;
-  readonly servers: readonly string[];
+  readonly servers: readonly { readonly name: string; readonly definition?: ServerDefinition }[];
   readonly limits?: Partial<CodeModeLimits>;
 }
 
-export interface CodeModeLimits extends SandboxLimits {
+export interface CodeModeLimits extends Omit<SandboxLimits, 'maxLogChars'> {
   readonly maxOutputChars: number;
 }
 
@@ -59,17 +61,20 @@ export function resolveCodeModeLimits(
     memoryBytes: overrides.memoryBytes ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MEMORY_MB) ?? 64) * 1024 * 1024,
     maxToolCalls: overrides.maxToolCalls ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TOOL_CALLS) ?? 200,
     maxOutputChars: overrides.maxOutputChars ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS) ?? 24_000,
+    maxTransferChars:
+      overrides.maxTransferChars ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TRANSFER_MB) ?? 16) * 1024 * 1024,
   };
 }
 
 export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
   const limits = resolveCodeModeLimits(options.limits);
-  const loadCatalog = () => buildCatalog(options.runtime, options.servers);
+  const catalogs = new CatalogCache(options.runtime, options.servers);
+  const loadCatalog = (budgetMs = limits.timeoutMs) => catalogs.load(budgetMs);
 
   return {
     async list() {
       const catalog = await loadCatalog();
-      if (catalog.entries.length === 0 && catalog.unavailable.length > 0) {
+      if (options.servers.length > 0 && catalog.unavailable.length === options.servers.length) {
         throw new Error(catalog.unavailable.map((entry) => `${entry.server}: ${entry.reason}`).join('; '));
       }
       return codeModeToolDefinitions(catalog);
@@ -92,8 +97,13 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
           if (typeof args.code !== 'string' || args.code.trim() === '') {
             return textResult('execute needs `code`: the body of an async JavaScript function.', true);
           }
+          const startedAt = Date.now();
           const catalog = await loadCatalog();
-          const outcome = await executeScript(options.runtime, catalog, args.code, limits);
+          const remainingMs = Math.max(1, limits.timeoutMs - (Date.now() - startedAt));
+          const outcome = await executeScript(options.runtime, catalog, args.code, {
+            ...limits,
+            timeoutMs: remainingMs,
+          });
           return renderOutcome(outcome, limits.maxOutputChars);
         }
         default:
@@ -103,37 +113,87 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
   };
 }
 
-async function buildCatalog(runtime: CodeModeOptions['runtime'], servers: readonly string[]): Promise<Catalog> {
-  const listed = await Promise.all(
-    servers.map(async (server) => {
-      try {
-        const tools = (await runtime.listTools(server, {
-          includeSchema: true,
-          autoAuthorize: true,
-        })) as ServerToolInfo[];
-        return { server, tools };
-      } catch (error) {
-        console.warn(`[mcporter] serve: skipping tools from '${server}': ${describeError(error)}`);
-        return { server, error: describeError(error) };
+interface ServerListing {
+  readonly at: number;
+  readonly tools?: ServerToolInfo[];
+  readonly error?: string;
+}
+
+const LISTING_TTL_MS = 60_000;
+const FAILED_LISTING_TTL_MS = 30_000;
+const LISTING_SHARE_OF_BUDGET = 0.25;
+
+// Every code-mode call needs the served catalog. Listings are cached, shared while in flight, and
+// waited on for at most a quarter of the caller's budget, so one stalled or failing server neither
+// holds every call open nor uses up a script's time; a slow refresh falls back to the last listing.
+class CatalogCache {
+  private readonly settled = new Map<string, ServerListing>();
+  private readonly pending = new Map<string, Promise<ServerListing>>();
+
+  constructor(
+    private readonly runtime: CodeModeOptions['runtime'],
+    private readonly servers: CodeModeOptions['servers']
+  ) {}
+
+  async load(budgetMs: number): Promise<Catalog> {
+    const waitMs = Math.max(1, Math.floor(budgetMs * LISTING_SHARE_OF_BUDGET));
+    const listed = await Promise.all(
+      this.servers.map(async (served) => ({ server: served.name, listing: await this.listing(served, waitMs) }))
+    );
+    const entries: CatalogEntry[] = [];
+    const unavailable: Catalog['unavailable'] = [];
+    for (const { server, listing } of listed) {
+      if (!listing.tools) {
+        unavailable.push({ server, reason: listing.error ?? 'unavailable' });
+        continue;
       }
-    })
-  );
-  const entries: CatalogEntry[] = [];
-  const unavailable: Catalog['unavailable'] = [];
-  for (const result of listed) {
-    if ('error' in result) {
-      unavailable.push({ server: result.server, reason: result.error ?? 'unavailable' });
-      continue;
+      for (const tool of listing.tools) {
+        const access = `mcp${propertyAccess(server)}${propertyAccess(tool.name)}`;
+        const options = extractOptions(tool);
+        const params = formatParameterObjectType(options);
+        const allOptional = options.every((option) => !option.required);
+        const signature = params ? `${access}(args${allOptional ? '?' : ''}: ${params})` : `${access}()`;
+        entries.push({ server, tool, access, signature });
+      }
     }
-    for (const tool of result.tools) {
-      const access = `mcp${propertyAccess(result.server)}${propertyAccess(tool.name)}`;
-      const params = formatParameterObjectType(extractOptions(tool));
-      const allOptional = extractOptions(tool).every((option) => !option.required);
-      const signature = params ? `${access}(args${allOptional ? '?' : ''}: ${params})` : `${access}()`;
-      entries.push({ server: result.server, tool, access, signature });
+    return { entries, unavailable };
+  }
+
+  private async listing(served: CodeModeOptions['servers'][number], waitMs: number): Promise<ServerListing> {
+    const cached = this.settled.get(served.name);
+    if (cached && Date.now() - cached.at < (cached.tools ? LISTING_TTL_MS : FAILED_LISTING_TTL_MS)) {
+      return cached;
+    }
+    let inflight = this.pending.get(served.name);
+    if (!inflight) {
+      inflight = this.refresh(served);
+      this.pending.set(served.name, inflight);
+    }
+    try {
+      return await withTimeout(inflight, waitMs, `listing its tools is taking longer than ${waitMs} ms`);
+    } catch (error) {
+      return cached?.tools ? cached : { at: Date.now(), error: describeError(error) };
     }
   }
-  return { entries, unavailable };
+
+  private async refresh(served: CodeModeOptions['servers'][number]): Promise<ServerListing> {
+    const timeoutMs = resolveListTimeout(undefined, served.definition);
+    let listing: ServerListing;
+    try {
+      const tools = (await withTimeout(
+        this.runtime.listTools(served.name, { includeSchema: true, autoAuthorize: true, timeoutMs }),
+        timeoutMs,
+        `listing its tools took longer than ${timeoutMs} ms`
+      )) as ServerToolInfo[];
+      listing = { at: Date.now(), tools };
+    } catch (error) {
+      console.warn(`[mcporter] serve: skipping tools from '${served.name}': ${describeError(error)}`);
+      listing = { at: Date.now(), error: describeError(error) };
+    }
+    this.settled.set(served.name, listing);
+    this.pending.delete(served.name);
+    return listing;
+  }
 }
 
 function codeModeToolDefinitions(catalog: Catalog): Tool[] {
@@ -204,7 +264,7 @@ The code is the body of an async function:
 
 Calling tools:
 - mcp.<server>.<tool>(args) calls a tool; use mcp["server-name"] for names that aren't identifiers. call(server, tool, args) does the same with names as strings.
-- A call resolves to the tool's structured content when it has one, else its text, parsed as JSON when it is JSON. Several text blocks come back as an array of strings; images and other blocks as objects with their type.
+- A call resolves to the tool's structured content when it has one, else its text, parsed when it is a JSON object or array (other text, numbers included, stays a string so long IDs keep every digit). Several text blocks come back as an array of strings; images and other blocks as objects with their type.
 - A call that fails throws an Error with the tool's message. Run independent calls together with Promise.all.
 - searchTools(query, limit) and describeTool(server, tool) work inside the script too.
 
@@ -216,8 +276,12 @@ async function executeScript(
   code: string,
   limits: CodeModeLimits
 ): Promise<SandboxOutcome> {
-  const toolNames: Record<string, string[]> = {};
-  for (const entry of catalog.entries) (toolNames[entry.server] ??= []).push(entry.tool.name);
+  const toolNames = new Map<string, string[]>();
+  for (const entry of catalog.entries) {
+    const names = toolNames.get(entry.server);
+    if (names) names.push(entry.tool.name);
+    else toolNames.set(entry.server, [entry.tool.name]);
+  }
   return await runSandboxedScript(
     code,
     {
@@ -241,7 +305,7 @@ async function executeScript(
         return described.data;
       },
     },
-    limits
+    { ...limits, maxLogChars: limits.maxOutputChars }
   );
 }
 
@@ -415,14 +479,21 @@ function formatValue(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
+function cutMarker(cut: number): string {
+  return `\n…[${cut} characters cut: return less, or filter in the script]…\n`;
+}
+
 export function truncateMiddle(text: string, maxChars: number): string {
   if (text.length <= maxChars) {
     return text;
   }
-  const keep = Math.max(0, maxChars - 80);
+  const keep = maxChars - cutMarker(text.length).length;
+  if (keep < 2) {
+    return text.slice(0, maxChars);
+  }
   const head = text.slice(0, Math.ceil(keep * 0.6));
   const tail = text.slice(text.length - Math.floor(keep * 0.4));
-  return `${head}\n…[${text.length - head.length - tail.length} characters cut: return less, or filter in the script]…\n${tail}`;
+  return `${head}${cutMarker(text.length - head.length - tail.length)}${tail}`;
 }
 
 function textResult(text: string, isError = false): CallToolResult {
@@ -438,6 +509,18 @@ function summarize(description: string | undefined): string {
 
 function propertyAccess(name: string): string {
   return IDENTIFIER.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function stringArg(value: unknown): string {

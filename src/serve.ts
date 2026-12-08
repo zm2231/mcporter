@@ -176,7 +176,7 @@ export function createBridgeServer(options: ServeOptions): McpServer {
   if (options.codeMode) {
     const codeMode = createCodeModeTools({
       runtime: options.runtime,
-      servers: servedServers.map((served) => served.name),
+      servers: servedServers,
       limits: options.codeModeLimits,
     });
     server.server.setRequestHandler(

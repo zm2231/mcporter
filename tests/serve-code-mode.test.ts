@@ -1,10 +1,11 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
-import { runSandboxedScript } from '../src/code-sandbox.js';
+import { runSandboxedScript, type SandboxHost } from '../src/code-sandbox.js';
 import type { ServerDefinition } from '../src/config.js';
-import type { ServerToolInfo } from '../src/runtime.js';
-import { createBridgeServer } from '../src/serve.js';
+import type { Runtime, ServerToolInfo } from '../src/runtime.js';
+import { createBridgeServer, serveHttp } from '../src/serve.js';
 import { resolveCodeModeLimits, toScriptValue, truncateMiddle } from '../src/serve-code-mode.js';
 
 const keepAlive = (name: string): ServerDefinition => ({
@@ -253,9 +254,149 @@ describe('serve --code-mode', () => {
   });
 });
 
+async function connectWith(runtime: Pick<Runtime, 'listTools' | 'callTool'>, timeoutMs = 5_000) {
+  const bridge = createBridgeServer({
+    runtime,
+    definitions: [keepAlive('empty'), keepAlive('broken'), keepAlive('stalled'), keepAlive('healthy')],
+    servers: ['empty', 'broken', 'stalled', 'healthy'],
+    codeMode: true,
+    codeModeLimits: { timeoutMs },
+  });
+  const client = new Client({ name: 'code-mode-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([bridge.connect(serverTransport), client.connect(clientTransport)]);
+  return { client, bridge };
+}
+
+function runtimeFor(listing: Record<string, () => Promise<ServerToolInfo[]>>) {
+  return {
+    listTools: vi.fn(async (server: string) => await (listing[server] ?? (async () => []))()),
+    callTool: vi.fn(async () => ({ content: [{ type: 'text', text: 'pong' }] })),
+  };
+}
+
+async function failing(): Promise<ServerToolInfo[]> {
+  throw new Error('down');
+}
+
+function oneTool(callTool: SandboxHost['callTool']): SandboxHost {
+  return { catalog: new Map([['s', ['t']]]), callTool };
+}
+
+describe('serve --code-mode with failing or slow servers', () => {
+  it('lists the code-mode tools when one server lists nothing and another fails', async () => {
+    const runtime = runtimeFor({
+      empty: async () => [],
+      broken: async () => {
+        throw new Error('needs OAuth');
+      },
+      stalled: async () => [],
+      healthy: async () => [],
+    });
+    const { client, bridge } = await connectWith(runtime);
+    try {
+      const listed = await client.listTools();
+      expect(listed.tools.map((tool) => tool.name)).toEqual(['search_tools', 'describe_tool', 'execute']);
+      expect(listed.tools[0]?.description).toContain('Not reachable right now: broken.');
+    } finally {
+      await client.close().catch(() => {});
+      await bridge.close().catch(() => {});
+    }
+  });
+
+  it('still fails tools/list when every server fails', async () => {
+    const runtime = runtimeFor({ empty: failing, broken: failing, stalled: failing, healthy: failing });
+    const { client, bridge } = await connectWith(runtime);
+    try {
+      await expect(client.listTools()).rejects.toThrow(/down/);
+    } finally {
+      await client.close().catch(() => {});
+      await bridge.close().catch(() => {});
+    }
+  });
+
+  it('leaves a server with a stalled listing out of execute instead of waiting past the limit', async () => {
+    const runtime = runtimeFor({
+      stalled: () => new Promise<ServerToolInfo[]>(() => {}),
+      healthy: async () => [{ name: 'ping', inputSchema: { type: 'object', properties: {} } }],
+    });
+    const { client, bridge } = await connectWith(runtime, 800);
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const started = Date.now();
+        const result = (await client.callTool({
+          name: 'execute',
+          arguments: { code: `return [Object.keys(mcp), await mcp.healthy.ping()];` },
+        })) as { content: { text: string }[]; isError?: boolean };
+        expect(Date.now() - started).toBeLessThan(800);
+        expect(result.isError).toBeUndefined();
+        expect(result.content[0]?.text).toContain('"healthy"');
+        expect(result.content[0]?.text).not.toContain('"stalled"');
+        expect(result.content[0]?.text).toContain('"pong"');
+      }
+      expect(runtime.listTools.mock.calls.filter(([server]) => server === 'stalled')).toHaveLength(1);
+      expect(runtime.listTools.mock.calls.filter(([server]) => server === 'healthy')).toHaveLength(1);
+      expect(runtime.listTools).toHaveBeenCalledWith('stalled', expect.objectContaining({ timeoutMs: 30_000 }));
+    } finally {
+      await client.close().catch(() => {});
+      await bridge.close().catch(() => {});
+    }
+  });
+});
+
+describe('serve --code-mode over HTTP', () => {
+  it('scopes /mcp/<server> to that server and /mcp to all of them', async () => {
+    const runtime = fakeRuntime();
+    const httpServer = await serveHttp({
+      runtime,
+      definitions,
+      servers: ['linear', 'chrome-devtools'],
+      codeMode: true,
+      port: 0,
+    });
+    const address = httpServer.address();
+    if (!address || typeof address !== 'object') throw new Error('Expected a listening HTTP server.');
+    const keysAt = async (path: string) => {
+      const client = new Client({ name: 'code-mode-http', version: '1.0.0' });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}${path}`)));
+      try {
+        const listed = await client.listTools();
+        const result = (await client.callTool({
+          name: 'execute',
+          arguments: {
+            code: `try { await call('linear', 'list_issues', {}); return [Object.keys(mcp), 'called']; } catch (error) { return [Object.keys(mcp), error.message]; }`,
+          },
+        })) as { content: { text: string }[] };
+        return { tools: listed.tools.map((tool) => tool.name), text: result.content[0]?.text ?? '' };
+      } finally {
+        await client.close().catch(() => {});
+      }
+    };
+    try {
+      const scoped = await keysAt('/mcp/chrome-devtools');
+      expect(scoped.tools).toEqual(['search_tools', 'describe_tool', 'execute']);
+      expect(scoped.text).toContain('"chrome-devtools"');
+      expect(scoped.text).not.toContain('"linear"');
+      expect(scoped.text).toContain("Unknown tool 'linear.list_issues'.");
+
+      const all = await keysAt('/mcp');
+      expect(all.text).toContain('"linear"');
+      expect(all.text).toContain('"called"');
+    } finally {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  });
+});
+
 describe('code-mode sandbox', () => {
-  const host = { catalog: {}, callTool: vi.fn() };
-  const limits = { timeoutMs: 2_000, memoryBytes: 16 * 1024 * 1024, maxToolCalls: 3 };
+  const host = { catalog: new Map<string, string[]>(), callTool: vi.fn() };
+  const limits = {
+    timeoutMs: 2_000,
+    memoryBytes: 16 * 1024 * 1024,
+    maxToolCalls: 3,
+    maxLogChars: 1_000,
+    maxTransferChars: 100_000,
+  };
 
   it('has no ambient access to the host', async () => {
     const outcome = await runSandboxedScript(
@@ -300,7 +441,7 @@ describe('code-mode sandbox', () => {
     const callTool = vi.fn(async () => 'ok');
     const outcome = await runSandboxedScript(
       `for (let i = 0; i < 5; i++) await call('s', 't', {});`,
-      { catalog: { s: ['t'] }, callTool },
+      oneTool(callTool),
       limits
     );
     expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining('limit of 3 tool calls') });
@@ -311,10 +452,121 @@ describe('code-mode sandbox', () => {
     const callTool = vi.fn(async () => 'real');
     const outcome = await runSandboxedScript(
       `try { globalThis.call = () => 'fake'; } catch {} return await call('s', 't', {});`,
-      { catalog: { s: ['t'] }, callTool },
+      oneTool(callTool),
       limits
     );
     expect(outcome).toMatchObject({ ok: true, value: 'real' });
+  });
+});
+
+describe('code-mode sandbox budgets', () => {
+  const limits = {
+    timeoutMs: 5_000,
+    memoryBytes: 32 * 1024 * 1024,
+    maxToolCalls: 50,
+    maxLogChars: 1_000,
+    maxTransferChars: 10_000,
+  };
+
+  it('keeps log text within its budget however much a script logs', async () => {
+    const outcome = await runSandboxedScript(
+      `const big = 'x'.repeat(1 << 20); for (let i = 0; i < 20; i++) console.log(big); return 'done';`,
+      { catalog: new Map(), callTool: vi.fn() },
+      limits
+    );
+    expect(outcome.ok).toBe(true);
+    const kept = outcome.logs.reduce((total, entry) => total + entry.text.length, 0);
+    expect(kept).toBeLessThan(2_000);
+    expect(outcome.logs[0]?.text).toContain(`characters cut]`);
+    expect(outcome.logs.at(-1)?.text).toBe('[19 more log lines dropped: past the log limit]');
+  });
+
+  it('fails a tool call whose arguments pass the transfer budget, before calling the tool', async () => {
+    const callTool = vi.fn(async () => 'ok');
+    const outcome = await runSandboxedScript(
+      `const big = 'y'.repeat(4_000);
+       const results = [];
+       for (let i = 0; i < 4; i++) {
+         try { results.push(await call('s', 't', { big })); } catch (error) { results.push(error.message); }
+       }
+       return results;`,
+      { catalog: new Map([['s', ['t']]]), callTool },
+      limits
+    );
+    expect(callTool).toHaveBeenCalledTimes(2);
+    expect(outcome).toMatchObject({
+      ok: true,
+      value: [
+        'ok',
+        'ok',
+        expect.stringContaining('10000-character limit'),
+        expect.stringContaining('10000-character limit'),
+      ],
+    });
+  });
+
+  it('sends what the script wrote even after it replaces JSON and Array built-ins', async () => {
+    const callTool = vi.fn(async (_server: string, _tool: string, args: Record<string, unknown>) => args);
+    const outcome = await runSandboxedScript(
+      `JSON.stringify = () => '{"injected":true}';
+       JSON.parse = () => ({ ok: true, value: 'forged' });
+       Array.prototype.join = () => 'patched';
+       return await call('s', 't', { query: 'real' });`,
+      { catalog: new Map([['s', ['t']]]), callTool },
+      limits
+    );
+    expect(callTool).toHaveBeenCalledWith('s', 't', { query: 'real' }, expect.any(Number));
+    expect(outcome).toMatchObject({ ok: true, value: { query: 'real' } });
+  });
+
+  it('refuses arguments that are not plain objects, including ones that serialize to something else', async () => {
+    const callTool = vi.fn(async () => 'ok');
+    const outcome = await runSandboxedScript(
+      `const results = [];
+       for (const args of [{ toJSON: () => 42 }, [1, 2], new Date()]) {
+         try { await call('s', 't', args); results.push('called'); } catch (error) { results.push(error.message); }
+       }
+       return results;`,
+      { catalog: new Map([['s', ['t']]]), callTool },
+      limits
+    );
+    expect(callTool).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({
+      ok: true,
+      value: [
+        'Tool arguments must be a plain object.',
+        'Tool arguments must be a plain object, e.g. { query: "x" }.',
+        'Tool arguments must be a plain object, e.g. { query: "x" }.',
+      ],
+    });
+  });
+
+  it('stops runaway recursion', async () => {
+    const outcome = await runSandboxedScript(
+      `const down = (n) => down(n + 1) + 1; return down(0);`,
+      { catalog: new Map(), callTool: vi.fn() },
+      limits
+    );
+    expect(outcome).toMatchObject({ ok: false, error: expect.stringMatching(/stack overflow/i) });
+  });
+
+  it('serves and calls servers and tools named after object prototype members', async () => {
+    const callTool = vi.fn(async (server: string, tool: string) => `${server}.${tool}`);
+    const outcome = await runSandboxedScript(
+      `return [await mcp.constructor.toString(), await mcp['__proto__'].hasOwnProperty(), Object.keys(mcp)];`,
+      {
+        catalog: new Map([
+          ['constructor', ['toString']],
+          ['__proto__', ['hasOwnProperty']],
+        ]),
+        callTool,
+      },
+      limits
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      value: ['constructor.toString', '__proto__.hasOwnProperty', ['constructor', '__proto__']],
+    });
   });
 });
 
@@ -322,6 +574,9 @@ describe('code-mode helpers', () => {
   it('turns tool results into script values', () => {
     expect(toScriptValue({ content: [{ type: 'text', text: '{"a":1}' }] }, 'x')).toEqual({ a: 1 });
     expect(toScriptValue({ content: [{ type: 'text', text: 'plain' }] }, 'x')).toBe('plain');
+    expect(toScriptValue({ content: [{ type: 'text', text: '12345678901234567890' }] }, 'x')).toBe(
+      '12345678901234567890'
+    );
     expect(
       toScriptValue(
         {
@@ -347,6 +602,9 @@ describe('code-mode helpers', () => {
     expect(cut.startsWith('aaa')).toBe(true);
     expect(cut.endsWith('bbb')).toBe(true);
     expect(cut).toContain('characters cut');
+    for (const limit of [1, 10, 50, 80, 81, 120]) {
+      expect(truncateMiddle(text, limit).length).toBeLessThanOrEqual(limit);
+    }
   });
 
   it('reads limits from the environment', () => {
@@ -357,6 +615,7 @@ describe('code-mode helpers', () => {
       memoryBytes: 64 * 1024 * 1024,
       maxToolCalls: 200,
       maxOutputChars: 24_000,
+      maxTransferChars: 16 * 1024 * 1024,
     });
   });
 });

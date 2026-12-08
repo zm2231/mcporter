@@ -122,8 +122,9 @@ three tool definitions however many servers and tools are behind them.
 - `execute({ code })` runs `code` as the body of an async JavaScript function.
   `mcp.<server>.<tool>(args)` (or `mcp["server-name"]` and
   `call(server, tool, args)`) calls a served tool through the daemon and
-  resolves to its structured content, else its text, parsed as JSON when it
-  is JSON. A tool error throws. `searchTools` and `describeTool` are available
+  resolves to its structured content, else its text, parsed when it is a JSON
+  object or array. Other text, numbers included, stays a string so long IDs
+  keep every digit. A tool error throws. `searchTools` and `describeTool` are available
   inside the script, and `console.*` lines come back with the result. Only the
   script's return value and logs enter the client's context, cut from the
   middle past the output limit.
@@ -139,7 +140,18 @@ between calls.
 | Wall-clock time per script, tool calls included | 120000 ms | `MCPORTER_CODE_MODE_TIMEOUT_MS`       |
 | Sandbox memory                                  | 64 MB     | `MCPORTER_CODE_MODE_MEMORY_MB`        |
 | Tool calls per script                           | 200       | `MCPORTER_CODE_MODE_MAX_TOOL_CALLS`   |
-| Characters returned                             | 24000     | `MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS` |
+| Characters returned (result and logs)           | 24000     | `MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS` |
+| Tool and lookup arguments sent per script       | 16 MB     | `MCPORTER_CODE_MODE_MAX_TRANSFER_MB`  |
+
+The bridge caches each server's tool listing for 60 seconds (30 seconds after
+a failure) and shares a listing already in progress. A call waits for a
+listing at most a quarter of its time limit: a server whose listing is slower
+is left out of that call, or served from its previous listing, while the
+listing finishes in the background under the same timeout `mcporter list`
+uses (30 s by default, `MCPORTER_LIST_TIMEOUT` to change it). Log text past the output limit is dropped as it is written,
+and arguments past the transfer limit fail the call that sends them, so a
+script cannot make the bridge hold more than these limits outside the
+sandbox's own memory.
 
 A script that runs past its time is stopped, but tool calls it already started
 keep running on their servers. Each tool call receives the time the script has
