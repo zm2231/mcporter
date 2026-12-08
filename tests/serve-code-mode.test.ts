@@ -396,6 +396,7 @@ describe('code-mode sandbox', () => {
     maxToolCalls: 3,
     maxLogChars: 1_000,
     maxTransferChars: 100_000,
+    maxResultChars: 100_000,
   };
 
   it('has no ambient access to the host', async () => {
@@ -466,6 +467,7 @@ describe('code-mode sandbox budgets', () => {
     maxToolCalls: 50,
     maxLogChars: 1_000,
     maxTransferChars: 10_000,
+    maxResultChars: 10_000,
   };
 
   it('keeps log text within its budget however much a script logs', async () => {
@@ -539,6 +541,36 @@ describe('code-mode sandbox budgets', () => {
         'Tool arguments must be a plain object, e.g. { query: "x" }.',
       ],
     });
+  });
+
+  it('returns values JSON cannot hold in a readable form, and refuses a result past its budget', async () => {
+    const host = { catalog: new Map(), callTool: vi.fn() };
+    const read = async (code: string) => await runSandboxedScript(code, host, limits);
+    expect(await read('return 12345678901234567890n;')).toMatchObject({ ok: true, value: '12345678901234567890n' });
+    expect(
+      await read('return { n: 2n, f() {}, s: Symbol("x"), m: new Map([["k", 1]]), set: new Set([1]) };')
+    ).toMatchObject({
+      ok: true,
+      value: { n: '2n', f: '[function f]', s: 'Symbol(x)', m: [['k', 1]], set: [1] },
+    });
+    expect(await read('return new Error("oops");')).toMatchObject({
+      ok: true,
+      value: { name: 'Error', message: 'oops' },
+    });
+    expect(await read('const a = {}; a.self = a; return a;')).toMatchObject({
+      ok: true,
+      value: expect.stringContaining('[unserializable result:'),
+    });
+    expect(await read('JSON.stringify = () => "forged"; return { real: true };')).toMatchObject({
+      ok: true,
+      value: { real: true },
+    });
+    expect(await read('return "z".repeat(20000);')).toMatchObject({
+      ok: true,
+      value: expect.stringContaining('over the 10000-character limit'),
+    });
+    const logged = await read('console.log(5n, new Map([[1, 2]])); return 1;');
+    expect(logged.logs).toEqual([{ level: 'log', text: '"5n" [[1,2]]' }]);
   });
 
   it('stops runaway recursion', async () => {

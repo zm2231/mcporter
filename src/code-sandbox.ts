@@ -15,6 +15,8 @@ export interface SandboxLimits {
   readonly maxLogChars: number;
   /** Characters of tool and lookup arguments a script may send to the host in total. */
   readonly maxTransferChars: number;
+  /** Characters of serialized result the host reads; a larger result is reported, not copied. */
+  readonly maxResultChars: number;
 }
 
 export interface SandboxHost {
@@ -58,6 +60,9 @@ const PRELUDE = String.raw`(() => {
   const TypeErrorCtor = TypeError;
   const ProxyCtor = Proxy;
   const StringCtor = String;
+  const MapCtor = Map;
+  const SetCtor = Set;
+  const arrayFrom = Array.from;
   const logLimit = host.logLimit;
   const catalog = parse(host.catalog);
   const encode = (value) => (value === undefined ? undefined : stringify(value));
@@ -107,15 +112,38 @@ const PRELUDE = String.raw`(() => {
   const mcp = strict(freeze(servers), (server) =>
     "No server '" + server + "' is served here. Servers: " + names(serverNames) + '.'
   );
+  const toPlain = (key, value) => {
+    switch (typeof value) {
+      case 'bigint':
+        return StringCtor(value) + 'n';
+      case 'function':
+        return '[function ' + (value.name || 'anonymous') + ']';
+      case 'symbol':
+        return StringCtor(value);
+      case 'object':
+        if (value instanceof MapCtor) return arrayFrom(value);
+        if (value instanceof SetCtor) return arrayFrom(value);
+        if (value instanceof ErrorCtor) {
+          return { name: value.name, message: value.message, stack: value.stack };
+        }
+        return value;
+      default:
+        return value;
+    }
+  };
+  const serialize = (value) => {
+    try {
+      return stringify(value, toPlain);
+    } catch (error) {
+      return stringify('[unserializable result: ' + StringCtor(error && error.message) + ']');
+    }
+  };
+  host.expose(serialize);
   const format = (value) => {
     if (typeof value === 'string') return value;
-    try {
-      if (value instanceof ErrorCtor) return StringCtor(value.stack || value);
-      const text = stringify(value);
-      return text === undefined ? StringCtor(value) : text;
-    } catch {
-      return '[unprintable value]';
-    }
+    if (value instanceof ErrorCtor) return StringCtor(value.stack || value);
+    const text = serialize(value);
+    return text === undefined ? StringCtor(value) : text;
   };
   const logger = (level) => (...values) => {
     const parts = [];
@@ -295,6 +323,13 @@ export async function runSandboxedScript(
   context.setProp(hostObject, 'log', logFn);
   logFn.dispose();
 
+  let serializer: QuickJSHandle | undefined;
+  const exposeFn = context.newFunction('expose', (fnHandle) => {
+    serializer ??= fnHandle.dup();
+  });
+  context.setProp(hostObject, 'expose', exposeFn);
+  exposeFn.dispose();
+
   context.setProp(context.global, '__mcporterHost', hostObject);
   hostObject.dispose();
 
@@ -356,7 +391,7 @@ export async function runSandboxedScript(
       settled.error.dispose();
       return finish({ ok: false, error, logs, toolCalls });
     }
-    const value = readResultValue(context, settled.value);
+    const value = readResultValue(context, serializer, settled.value, limits.maxResultChars);
     settled.value.dispose();
     return finish({ ok: true, value, logs, toolCalls });
   } catch (error) {
@@ -366,9 +401,38 @@ export async function runSandboxedScript(
   }
 }
 
-function readResultValue(context: QuickJSContext, handle: QuickJSHandle): unknown {
-  // dump serializes in C, so a script that replaced JSON.stringify cannot change how its result is read.
-  return context.typeof(handle) === 'undefined' ? undefined : (context.dump(handle) as unknown);
+function readResultValue(
+  context: QuickJSContext,
+  serializer: QuickJSHandle | undefined,
+  handle: QuickJSHandle,
+  maxChars: number
+): unknown {
+  if (context.typeof(handle) === 'undefined') {
+    return undefined;
+  }
+  if (!serializer) {
+    return '[unreadable result: the sandbox serializer is missing]';
+  }
+  const serialized = context.callFunction(serializer, context.undefined, handle);
+  if (serialized.error) {
+    const error = describeVmError(context.dump(serialized.error));
+    serialized.error.dispose();
+    return `[unserializable result: ${error}]`;
+  }
+  try {
+    if (context.typeof(serialized.value) !== 'string') {
+      return undefined;
+    }
+    const lengthHandle = context.getProp(serialized.value, 'length');
+    const length = context.getNumber(lengthHandle);
+    lengthHandle.dispose();
+    if (length > maxChars) {
+      return `[result not shown: ${length} characters of JSON, over the ${maxChars}-character limit. Return less, or filter in the script.]`;
+    }
+    return JSON.parse(context.getString(serialized.value)) as unknown;
+  } finally {
+    serialized.value.dispose();
+  }
 }
 
 function describeVmError(dumped: unknown): string {

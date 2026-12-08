@@ -19,7 +19,7 @@ export interface CodeModeOptions {
   readonly limits?: Partial<CodeModeLimits>;
 }
 
-export interface CodeModeLimits extends Omit<SandboxLimits, 'maxLogChars'> {
+export interface CodeModeLimits extends Omit<SandboxLimits, 'maxLogChars' | 'maxResultChars'> {
   readonly maxOutputChars: number;
 }
 
@@ -305,7 +305,7 @@ async function executeScript(
         return described.data;
       },
     },
-    { ...limits, maxLogChars: limits.maxOutputChars }
+    { ...limits, maxLogChars: limits.maxOutputChars, maxResultChars: limits.maxTransferChars }
   );
 }
 
