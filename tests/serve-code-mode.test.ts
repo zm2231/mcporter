@@ -13,6 +13,8 @@ import {
   truncateMiddle,
 } from '../src/serve-code-mode.js';
 
+const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+
 const sandboxProbe = vi.hoisted(() => ({
   live: 0,
   peak: 0,
@@ -1035,7 +1037,6 @@ describe('code-mode isolation from the serving process', () => {
     sandboxProbe.loadGate = load.promise;
     sandboxProbe.peak = 0;
     try {
-      const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
       const cancelled: ReturnType<typeof codeMode.call>[] = [];
       for (let index = 0; index < 2; index += 1) {
         const controller = new AbortController();
@@ -1057,6 +1058,41 @@ describe('code-mode isolation from the serving process', () => {
     } finally {
       sandboxProbe.loadGate = undefined;
     }
+  });
+
+  it('settles a script promptly when its time runs out or it is cancelled while the sandbox loads', async () => {
+    const runtime = runtimeFor({ s: async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }] });
+    const { codeMode } = withRuntime(runtime, ['s'], { maxConcurrentScripts: 1, timeoutMs: 150 });
+    const load = Promise.withResolvers<void>();
+    sandboxProbe.loadGate = load.promise;
+    sandboxProbe.peak = 0;
+    try {
+      const started = Date.now();
+      const timedOut = await codeMode.call('execute', { code: 'return 1;' });
+      expect(Date.now() - started).toBeLessThan(400);
+      expect(timedOut?.isError).toBe(true);
+      expect(timedOut?.content[0]).toEqual({
+        type: 'text',
+        text: 'Error:\nNothing ran: the sandbox did not load within 150 ms.',
+      });
+
+      const controller = new AbortController();
+      const cancelledAt = Date.now();
+      const cancelling = codeMode.call('execute', { code: 'return 1;' }, controller.signal);
+      await pause();
+      controller.abort();
+      const cancelled = await cancelling;
+      expect(Date.now() - cancelledAt).toBeLessThan(400);
+      expect(cancelled?.content[0]).toEqual({ type: 'text', text: expect.stringContaining('cancelled') });
+    } finally {
+      sandboxProbe.loadGate = undefined;
+      load.resolve();
+    }
+    expect(await codeMode.call('execute', { code: 'return 2;' })).toEqual({
+      content: [{ type: 'text', text: 'Result:\n2' }],
+    });
+    await vi.waitFor(() => expect(sandboxProbe.live).toBe(0));
+    expect(sandboxProbe.peak).toBe(1);
   });
 
   it('frees the slot of a worker that fails to start', async () => {
@@ -1281,9 +1317,16 @@ describe('code-mode work on the serving thread', () => {
 
   it('refuses a large structured tool result after bounded work on the serving thread', async () => {
     const rows = Array.from({ length: 1_000_000 }, (_, id) => ({ id, name: 'x' }));
+    let sampling = false;
+    let last = 0;
+    let worstGap = 0;
     const runtime = {
       listTools: vi.fn(async () => [{ name: 'dump', inputSchema: { type: 'object', properties: {} } }]),
-      callTool: vi.fn(async () => ({ content: [], structuredContent: { rows } })),
+      callTool: vi.fn(async () => {
+        sampling = true;
+        last = performance.now();
+        return { content: [], structuredContent: { rows } };
+      }),
     };
     const bridge = createBridgeServer({
       runtime,
@@ -1295,11 +1338,9 @@ describe('code-mode work on the serving thread', () => {
     const client = new Client({ name: 'code-mode-structured', version: '1.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([bridge.connect(serverTransport), client.connect(clientTransport)]);
-    let last = performance.now();
-    let worstGap = 0;
     const interval = setInterval(() => {
       const now = performance.now();
-      worstGap = Math.max(worstGap, now - last);
+      if (sampling) worstGap = Math.max(worstGap, now - last);
       last = now;
     }, 10);
     try {
@@ -1309,6 +1350,7 @@ describe('code-mode work on the serving thread', () => {
           code: `try { await tools.healthy__dump(); return 'got it'; } catch (error) { return error.message; }`,
         },
       })) as { content: { text: string }[] };
+      sampling = false;
       expect(result.content[0]?.text).toContain('returned a result larger than the');
       expect(worstGap).toBeLessThan(100);
     } finally {

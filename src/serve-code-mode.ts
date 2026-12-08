@@ -440,8 +440,12 @@ async function executeScript(
   const handedOff = Promise.withResolvers<void>();
   let sandbox: CodemodeSandbox | undefined;
   try {
-    const assets = await sandboxAssets();
-    if (signal?.aborted) return failure('aborted', CANCELLED);
+    const assets = await untilStopped(sandboxAssets(), signal, deadline);
+    if (assets === STOPPED) {
+      return signal?.aborted
+        ? failure('aborted', CANCELLED)
+        : failure('timeout', `Nothing ran: the sandbox did not load within ${limits.timeoutMs} ms.`);
+    }
     sandbox = new CodemodeSandbox({
       tools,
       globals,
@@ -476,6 +480,26 @@ function delay(ms: number): Promise<void> {
 }
 
 const CANCELLED = 'the client cancelled the call.';
+
+const STOPPED = Symbol('stopped');
+
+async function untilStopped<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  deadline: number
+): Promise<T | typeof STOPPED> {
+  if (signal?.aborted) return STOPPED;
+  const stop = Promise.withResolvers<typeof STOPPED>();
+  const onStop = () => stop.resolve(STOPPED);
+  const timer = setTimeout(onStop, Math.max(0, deadline - Date.now()));
+  signal?.addEventListener('abort', onStop, { once: true });
+  try {
+    return await Promise.race([promise, stop.promise]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onStop);
+  }
+}
 
 async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
   if (!signal) return await promise;
