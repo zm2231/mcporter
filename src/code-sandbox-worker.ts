@@ -1,5 +1,5 @@
 import { parentPort } from 'node:worker_threads';
-import { runSandboxedScript, type SandboxLimits } from './code-sandbox.js';
+import { runSandboxedScript, type SandboxLimits, type ToolPayload } from './code-sandbox.js';
 import type { WorkerReply, WorkerRequest, WorkerRun } from './code-sandbox-protocol.js';
 
 const port = parentPort;
@@ -25,6 +25,11 @@ function ask(request: WorkerRequestBody): Promise<unknown> {
   return waiter.promise;
 }
 
+port.on('messageerror', (error) => {
+  for (const waiter of pending.values()) waiter.reject(new Error(`A reply could not be read: ${error.message}`));
+  pending.clear();
+});
+
 port.on('message', (message: WorkerRun | WorkerReply) => {
   if (message.type === 'reply') {
     const waiter = pending.get(message.id);
@@ -34,18 +39,25 @@ port.on('message', (message: WorkerRun | WorkerReply) => {
     else waiter.reject(new Error(message.error));
     return;
   }
-  void run(message.code, message.catalog, message.limits);
+  void run(message.code, message.catalog, message.limits, message.deadline);
 });
 
-async function run(code: string, catalog: [string, string[]][], limits: SandboxLimits): Promise<void> {
+async function run(
+  code: string,
+  catalog: [string, string[]][],
+  limits: SandboxLimits,
+  deadline: number
+): Promise<void> {
   const outcome = await runSandboxedScript(
     code,
     {
       catalog: new Map(catalog),
-      callTool: (server, tool, args, timeoutMs) => ask({ type: 'call', server, tool, args, timeoutMs }),
+      callTool: async (server, tool, args, timeoutMs) =>
+        (await ask({ type: 'call', server, tool, args, timeoutMs })) as ToolPayload,
       lookup: (kind, args, timeoutMs) => ask({ type: 'lookup', kind, args: [...args], timeoutMs }),
     },
-    limits
+    limits,
+    deadline
   );
   port?.postMessage({ type: 'done', outcome });
 }

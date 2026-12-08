@@ -1,6 +1,7 @@
 import variant from '@jitl/quickjs-singlefile-mjs-release-sync';
 import {
   newQuickJSWASMModuleFromVariant,
+  newVariant,
   shouldInterruptAfterDeadline,
   type QuickJSContext,
   type QuickJSHandle,
@@ -20,9 +21,13 @@ export interface SandboxLimits {
   readonly maxResultChars: number;
 }
 
+export type ToolPayload =
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'json'; readonly text: string };
+
 export interface SandboxHost {
   readonly catalog: ReadonlyMap<string, readonly string[]>;
-  callTool(server: string, tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  callTool(server: string, tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<ToolPayload>;
   lookup?(kind: 'search' | 'describe', args: readonly unknown[], timeoutMs: number): Promise<unknown>;
 }
 
@@ -41,6 +46,9 @@ const MAX_STACK_BYTES = 128 * 1024;
 const MAX_LOG_ENTRIES = 1000;
 const MAX_NAME_CHARS = 1024;
 const MAX_ERROR_PART_CHARS = 4000;
+const WASM_PAGE_BYTES = 64 * 1024;
+const WASM_INITIAL_BYTES = 16 * 1024 * 1024;
+const WASM_OVERHEAD_BYTES = 32 * 1024 * 1024;
 
 export const SANDBOX_MESSAGES = {
   time: 'The script was stopped: it ran past its time limit.',
@@ -217,9 +225,9 @@ const PRELUDE = String.raw`(() => {
 export async function runSandboxedScript(
   code: string,
   host: SandboxHost,
-  limits: SandboxLimits
+  limits: SandboxLimits,
+  deadline = Date.now() + limits.timeoutMs
 ): Promise<SandboxOutcome> {
-  const deadline = Date.now() + limits.timeoutMs;
   const logs: SandboxLogEntry[] = [];
   let droppedLogs = 0;
   let logChars = 0;
@@ -227,7 +235,13 @@ export async function runSandboxedScript(
   let toolCalls = 0;
   let finished = false;
 
-  const module = await newQuickJSWASMModuleFromVariant(variant);
+  // QuickJS's memory limit covers its own heap, not the WebAssembly memory around it: a full heap can
+  // make quickjs-emscripten grow that memory without end. A fixed maximum turns that into a trap.
+  const wasmMemory = new WebAssembly.Memory({
+    initial: WASM_INITIAL_BYTES / WASM_PAGE_BYTES,
+    maximum: Math.ceil(Math.max(WASM_INITIAL_BYTES, limits.memoryBytes * 2 + WASM_OVERHEAD_BYTES) / WASM_PAGE_BYTES),
+  });
+  const module = await newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmMemory }));
   const runtime = module.newRuntime();
   runtime.setMemoryLimit(limits.memoryBytes);
   runtime.setMaxStackSize(MAX_STACK_BYTES);
@@ -271,7 +285,11 @@ export async function runSandboxedScript(
         }
       };
       const message = part('message');
-      return classifyError(`${part('name') ?? 'Error'}: ${message ?? '(no message)'}`, part('stack'));
+      const name = part('name');
+      if (message === undefined && name === undefined) {
+        return 'The script threw a value that could not be read.';
+      }
+      return classifyError(`${name ?? 'Error'}: ${message ?? '(no message)'}`, part('stack'));
     } catch (error) {
       return error instanceof RangeError
         ? SANDBOX_MESSAGES.stack
@@ -357,7 +375,7 @@ export async function runSandboxedScript(
           throw new Error('Tool arguments must be a plain object.');
         }
         const remaining = budgetCall();
-        return () => host.callTool(server, tool, args, remaining);
+        return async () => readPayload(await host.callTool(server, tool, args, remaining));
       })
     )
   );
@@ -511,6 +529,15 @@ function readEnvelope(
   }
 }
 
+function readPayload(payload: ToolPayload): unknown {
+  if (payload.kind === 'value') return payload.value;
+  try {
+    return JSON.parse(payload.text) as unknown;
+  } catch {
+    return payload.text;
+  }
+}
+
 function classifyError(head: string, stack: string | undefined): string {
   if (/^InternalError: interrupted\b/.test(head)) return SANDBOX_MESSAGES.time;
   if (/^InternalError: out of memory\b/.test(head)) return SANDBOX_MESSAGES.memory;
@@ -519,8 +546,12 @@ function classifyError(head: string, stack: string | undefined): string {
   return trimmed ? `${head}\n${trimmed}` : head;
 }
 
-function describeHostFailure(error: unknown): string {
-  return error instanceof RangeError ? SANDBOX_MESSAGES.stack : `The sandbox failed: ${describeError(error)}`;
+export function describeHostFailure(error: unknown): string {
+  if (error instanceof RangeError) return SANDBOX_MESSAGES.stack;
+  const message = describeError(error);
+  if (/memory access out of bounds|out of bounds memory access|Aborted\(OOM|Cannot enlarge memory/i.test(message))
+    return SANDBOX_MESSAGES.memory;
+  return `The sandbox failed: ${message}`;
 }
 
 function describeError(error: unknown): string {

@@ -151,8 +151,12 @@ the script has left as its timeout. A script that runs past its time is
 stopped, but tool calls it already started keep running on their servers.
 Results, errors and log lines are cut to the output limit inside the sandbox
 before the bridge reads them, and arguments past the transfer limit fail the
-call that sends them. A large tool result still has to fit in the sandbox's
-memory; one that does not fails the script, not the bridge.
+call that sends them. A tool result whose text is longer than a quarter of the
+sandbox memory (in characters) fails the call that asked for it, and JSON text
+is parsed inside the script's worker, not on the bridge's thread. The sandbox's
+WebAssembly memory is capped at twice its memory limit plus 32 MB, so a script
+that runs out of memory fails on its own and each running script stays within
+that bound.
 
 The bridge caches each server's tool listing for 60 seconds and shares a
 listing already in progress, across requests and across the `/mcp` and

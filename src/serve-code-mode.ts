@@ -3,7 +3,7 @@ import { extractOptions } from './cli/generate/tools.js';
 import { chooseClosestIdentifier } from './cli/identifier-helpers.js';
 import { resolveListTimeout } from './cli/timeouts.js';
 import { formatParameterObjectType } from './cli/list-signature.js';
-import type { SandboxLimits, SandboxOutcome } from './code-sandbox.js';
+import type { SandboxLimits, SandboxOutcome, ToolPayload } from './code-sandbox.js';
 import { createScriptSlots, runScriptInWorker, type ScriptSlots } from './code-sandbox-runner.js';
 import type { ServerDefinition } from './config.js';
 import type { Runtime, ServerToolInfo } from './runtime.js';
@@ -206,7 +206,15 @@ class CatalogCache {
     try {
       return await withTimeout(inflight, waitMs, `listing its tools is taking longer than ${waitMs} ms`);
     } catch (error) {
-      if (cached?.tools) return cached;
+      if (cached?.tools) {
+        if (this.pending.has(served.name)) {
+          this.settled.set(served.name, {
+            at: Date.now() - (LISTING_TTL_MS - FAILED_LISTING_TTL_MS),
+            tools: cached.tools,
+          });
+        }
+        return cached;
+      }
       const slow: ServerListing = { at: Date.now(), error: describeError(error) };
       if (this.pending.has(served.name)) this.settled.set(served.name, slow);
       return slow;
@@ -332,7 +340,7 @@ async function executeScript(
       catalog: toolNames,
       async callTool(server, tool, args, timeoutMs) {
         const result = await runtime.callTool(server, tool, { args, timeoutMs });
-        return toScriptValue(result, `${server}.${tool}`);
+        return toScriptValue(result, `${server}.${tool}`, Math.floor(limits.memoryBytes / 4));
       },
       async lookup(kind, args) {
         if (kind === 'search') {
@@ -460,9 +468,12 @@ function describeEntry(
   return { text, data };
 }
 
-export function toScriptValue(result: unknown, label: string): unknown {
+// Converts a tool result on the serving thread with work proportional to the number of blocks, not
+// their size: JSON text goes to the sandbox unparsed, and text a script could not hold is refused
+// before it is copied anywhere.
+export function toScriptValue(result: unknown, label: string, maxTextChars: number): ToolPayload {
   if (!result || typeof result !== 'object') {
-    return result;
+    return asValue(result);
   }
   const record = result as {
     isError?: unknown;
@@ -472,47 +483,56 @@ export function toScriptValue(result: unknown, label: string): unknown {
   };
   const blocks = Array.isArray(record.content) ? (record.content as Record<string, unknown>[]) : undefined;
   const texts = blocks?.filter((block) => block.type === 'text' && typeof block.text === 'string') ?? [];
+  const textChars = texts.reduce((total, block) => total + (block.text as string).length, 0);
   if (record.isError === true) {
-    const message = texts.map((block) => block.text as string).join('\n') || 'the tool reported an error';
+    const message =
+      texts.map((block) => (block.text as string).slice(0, 4_000)).join('\n') || 'the tool reported an error';
     throw new Error(`${label} failed: ${message}`);
   }
+  if (textChars > maxTextChars) {
+    throw new Error(
+      `${label} returned ${textChars} characters of text, more than a script's sandbox can hold (${maxTextChars}; raise MCPORTER_CODE_MODE_MEMORY_MB for more).`
+    );
+  }
   if (record.structuredContent !== undefined) {
-    return record.structuredContent;
+    return asValue(record.structuredContent);
   }
   if ('toolResult' in record && !blocks) {
-    return record.toolResult;
+    return asValue(record.toolResult);
   }
   if (!blocks) {
-    return result;
+    return asValue(result);
   }
   if (blocks.length === 0) {
-    return null;
+    return asValue(null);
   }
   if (texts.length === blocks.length) {
     if (texts.length === 1) {
-      return parseMaybeJson(texts[0]?.text as string);
+      const text = texts[0]?.text as string;
+      return looksLikeJsonContainer(text) ? { kind: 'json', text } : asValue(text);
     }
-    return texts.map((block) => block.text as string);
+    return asValue(texts.map((block) => block.text as string));
   }
-  return blocks.map((block) => {
-    if (block.type === 'text') return block.text;
-    if ((block.type === 'image' || block.type === 'audio') && typeof block.data === 'string') {
-      return Object.assign({}, block, { data: `[${block.type} omitted: ${block.data.length} base64 chars]` });
-    }
-    return block;
-  });
+  return asValue(
+    blocks.map((block) => {
+      if (block.type === 'text') return block.text;
+      if ((block.type === 'image' || block.type === 'audio') && typeof block.data === 'string') {
+        return Object.assign({}, block, { data: `[${block.type} omitted: ${block.data.length} base64 chars]` });
+      }
+      return block;
+    })
+  );
 }
 
-function parseMaybeJson(text: string): unknown {
-  const trimmed = text.trim();
-  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) {
-    return text;
-  }
-  try {
-    return JSON.parse(trimmed) as unknown;
-  } catch {
-    return text;
-  }
+function asValue(inner: unknown): ToolPayload {
+  return { kind: 'value', value: inner };
+}
+
+function looksLikeJsonContainer(text: string): boolean {
+  const match = /^\s*([[{])/.exec(text.slice(0, 64));
+  if (!match) return false;
+  const close = match[1] === '{' ? '}' : ']';
+  return /([\]}])\s*$/.exec(text.slice(-64))?.[1] === close;
 }
 
 export function renderOutcome(outcome: SandboxOutcome, maxChars: number): CallToolResult {

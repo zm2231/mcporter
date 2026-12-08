@@ -34,13 +34,18 @@ export async function runScriptInWorker(
     };
   }
   try {
-    return await runInWorker(code, host, { ...limits, timeoutMs: Math.max(1, deadline - Date.now()) });
+    return await runInWorker(code, host, limits, deadline);
   } finally {
     release(slots);
   }
 }
 
-function runInWorker(code: string, host: SandboxHost, limits: SandboxLimits): Promise<SandboxOutcome> {
+function runInWorker(
+  code: string,
+  host: SandboxHost,
+  limits: SandboxLimits,
+  deadline: number
+): Promise<SandboxOutcome> {
   const { url, execArgv } = workerLocation();
   const worker = new Worker(url, {
     execArgv,
@@ -68,17 +73,24 @@ function runInWorker(code: string, host: SandboxHost, limits: SandboxLimits): Pr
       done.resolve(message.outcome);
       return;
     }
-    const work =
-      message.type === 'call'
-        ? host.callTool(message.server, message.tool, message.args, message.timeoutMs)
-        : host.lookup
-          ? host.lookup(message.kind, message.args, message.timeoutMs)
-          : Promise.reject(new Error('Lookups are not available.'));
-    work.then(
+    const start = async (): Promise<unknown> => {
+      if (message.type === 'call') {
+        if (!host.catalog.get(message.server)?.includes(message.tool)) {
+          throw new Error(`Unknown tool '${message.server}.${message.tool}'.`);
+        }
+        return await host.callTool(message.server, message.tool, message.args, message.timeoutMs);
+      }
+      if (!host.lookup) throw new Error('Lookups are not available.');
+      return await host.lookup(message.kind, message.args, message.timeoutMs);
+    };
+    start().then(
       (value) => reply({ type: 'reply', id: message.id, ok: true, value }),
       (error: unknown) => reply({ type: 'reply', id: message.id, ok: false, error: describeError(error) })
     );
   });
+  worker.on('messageerror', (error) =>
+    done.resolve(failed(`The sandbox sent a message that could not be read: ${describeError(error)}`))
+  );
   worker.once('error', (error) => done.resolve(failed(`The sandbox stopped unexpectedly: ${describeError(error)}`)));
   worker.once('exit', (exitCode) =>
     done.resolve(failed(`The sandbox stopped unexpectedly (worker exit code ${exitCode}).`))
@@ -91,7 +103,7 @@ function runInWorker(code: string, host: SandboxHost, limits: SandboxLimits): Pr
           `The script did not finish within ${limits.timeoutMs} ms and its sandbox was stopped. Tool calls it started may still complete on their servers.`
         )
       ),
-    limits.timeoutMs + WORKER_GRACE_MS
+    Math.max(0, deadline - Date.now()) + WORKER_GRACE_MS
   );
 
   worker.postMessage(
@@ -100,6 +112,7 @@ function runInWorker(code: string, host: SandboxHost, limits: SandboxLimits): Pr
       code,
       catalog: [...host.catalog.entries()].map(([server, tools]) => [server, [...tools]]),
       limits,
+      deadline,
     } satisfies WorkerRun,
     []
   );

@@ -280,8 +280,17 @@ async function failing(): Promise<ServerToolInfo[]> {
   throw new Error('down');
 }
 
-function oneTool(callTool: SandboxHost['callTool']): SandboxHost {
-  return { catalog: new Map([['s', ['t']]]), callTool };
+type RawCall = (server: string, tool: string, args: Record<string, unknown>, timeoutMs: number) => Promise<unknown>;
+
+function asPayload(callTool: RawCall): SandboxHost['callTool'] {
+  return async (server, tool, args, timeoutMs) => ({
+    kind: 'value',
+    value: await callTool(server, tool, args, timeoutMs),
+  });
+}
+
+function oneTool(callTool: RawCall): SandboxHost {
+  return { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) };
 }
 
 describe('serve --code-mode with failing or slow servers', () => {
@@ -493,7 +502,7 @@ describe('code-mode sandbox budgets', () => {
          try { results.push(await call('s', 't', { big })); } catch (error) { results.push(error.message); }
        }
        return results;`,
-      { catalog: new Map([['s', ['t']]]), callTool },
+      { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) },
       limits
     );
     expect(callTool).toHaveBeenCalledTimes(2);
@@ -515,7 +524,7 @@ describe('code-mode sandbox budgets', () => {
        JSON.parse = () => ({ ok: true, value: 'forged' });
        Array.prototype.join = () => 'patched';
        return await call('s', 't', { query: 'real' });`,
-      { catalog: new Map([['s', ['t']]]), callTool },
+      { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) },
       limits
     );
     expect(callTool).toHaveBeenCalledWith('s', 't', { query: 'real' }, expect.any(Number));
@@ -530,7 +539,7 @@ describe('code-mode sandbox budgets', () => {
          try { await call('s', 't', args); results.push('called'); } catch (error) { results.push(error.message); }
        }
        return results;`,
-      { catalog: new Map([['s', ['t']]]), callTool },
+      { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) },
       limits
     );
     expect(callTool).not.toHaveBeenCalled();
@@ -591,7 +600,7 @@ describe('code-mode sandbox budgets', () => {
           ['constructor', ['toString']],
           ['__proto__', ['hasOwnProperty']],
         ]),
-        callTool,
+        callTool: asPayload(callTool),
       },
       limits
     );
@@ -602,29 +611,49 @@ describe('code-mode sandbox budgets', () => {
   });
 });
 
+function convert(result: unknown) {
+  return toScriptValue(result, 'x', 1_000);
+}
+
 describe('code-mode helpers', () => {
-  it('turns tool results into script values', () => {
-    expect(toScriptValue({ content: [{ type: 'text', text: '{"a":1}' }] }, 'x')).toEqual({ a: 1 });
-    expect(toScriptValue({ content: [{ type: 'text', text: 'plain' }] }, 'x')).toBe('plain');
-    expect(toScriptValue({ content: [{ type: 'text', text: '12345678901234567890' }] }, 'x')).toBe(
-      '12345678901234567890'
-    );
+  it('turns tool results into script values without parsing them on the serving thread', () => {
+    expect(convert({ content: [{ type: 'text', text: '{"a":1}' }] })).toEqual({ kind: 'json', text: '{"a":1}' });
+    expect(convert({ content: [{ type: 'text', text: ' [1, 2] ' }] })).toEqual({ kind: 'json', text: ' [1, 2] ' });
+    expect(convert({ content: [{ type: 'text', text: 'plain' }] })).toEqual({ kind: 'value', value: 'plain' });
+    expect(convert({ content: [{ type: 'text', text: '12345678901234567890' }] })).toEqual({
+      kind: 'value',
+      value: '12345678901234567890',
+    });
     expect(
-      toScriptValue(
-        {
-          content: [
-            { type: 'text', text: 'a' },
-            { type: 'text', text: 'b' },
-          ],
-        },
-        'x'
-      )
-    ).toEqual(['a', 'b']);
-    expect(toScriptValue({ content: [], structuredContent: { ok: true } }, 'x')).toEqual({ ok: true });
-    expect(toScriptValue({ toolResult: 42 }, 'x')).toBe(42);
-    expect(() => toScriptValue({ isError: true, content: [{ type: 'text', text: 'nope' }] }, 's.t')).toThrow(
-      's.t failed: nope'
+      convert({
+        content: [
+          { type: 'text', text: 'a' },
+          { type: 'text', text: 'b' },
+        ],
+      })
+    ).toEqual({ kind: 'value', value: ['a', 'b'] });
+    expect(convert({ content: [], structuredContent: { ok: true } })).toEqual({ kind: 'value', value: { ok: true } });
+    expect(convert({ toolResult: 42 })).toEqual({ kind: 'value', value: 42 });
+    expect(() => convert({ isError: true, content: [{ type: 'text', text: 'nope' }] })).toThrow('x failed: nope');
+    expect(() => convert({ content: [{ type: 'text', text: 'y'.repeat(1_001) }] })).toThrow(
+      'x returned 1001 characters of text, more than a script'
     );
+  });
+
+  it('parses JSON tool text inside the sandbox, and keeps invalid JSON as text', async () => {
+    const host: SandboxHost = {
+      catalog: new Map([['s', ['ok', 'bad']]]),
+      callTool: async (_server, tool) => ({ kind: 'json', text: tool === 'ok' ? '{"a":[1,2]}' : '{not json}' }),
+    };
+    const outcome = await runSandboxedScript(`return [await mcp.s.ok(), await mcp.s.bad()];`, host, {
+      timeoutMs: 2_000,
+      memoryBytes: 16 * 1024 * 1024,
+      maxToolCalls: 5,
+      maxLogChars: 100,
+      maxTransferChars: 1_000,
+      maxResultChars: 1_000,
+    });
+    expect(outcome).toMatchObject({ ok: true, value: [{ a: [1, 2] }, '{not json}'] });
   });
 
   it('cuts long output from the middle', () => {
@@ -663,22 +692,67 @@ describe('code-mode isolation from the serving process', () => {
     maxResultChars: 1_000,
   };
 
-  it('survives a script that fills its memory and then receives a large tool result', async () => {
+  it('stops a script that fills its memory and then receives a large tool result, without growing the process', async () => {
     const callTool = vi.fn(async () => 'r'.repeat(300_000));
-    const started = Date.now();
-    const outcome = await runScriptInWorker(
-      `const pending = call('s', 't', {});
-       const keep = [];
-       try { while (true) keep.push('x'.repeat(1 << 14) + keep.length); } catch {}
-       return (await pending).length;`,
-      oneTool(callTool),
-      limits,
-      createScriptSlots(2)
-    );
-    expect(outcome.ok).toBe(false);
-    expect(Date.now() - started).toBeLessThan(limits.timeoutMs + 3_000);
+    const baseline = process.memoryUsage().rss;
+    let peak = baseline;
+    const sampler = setInterval(() => {
+      peak = Math.max(peak, process.memoryUsage().rss);
+    }, 20);
+    try {
+      const started = Date.now();
+      const outcomes = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          runScriptInWorker(
+            `const pending = call('s', 't', {});
+             const keep = [];
+             try { while (true) keep.push('x'.repeat(1 << 14) + keep.length); } catch {}
+             return (await pending).length;`,
+            oneTool(callTool),
+            { ...limits, timeoutMs: 20_000, memoryBytes: 16 * 1024 * 1024 },
+            createScriptSlots(4)
+          )
+        )
+      );
+      for (const outcome of outcomes) {
+        expect(outcome).toMatchObject({ ok: false, error: 'The script was stopped: it ran out of memory.' });
+      }
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect((peak - baseline) / 1024 / 1024).toBeLessThan(800);
+    } finally {
+      clearInterval(sampler);
+    }
     const after = await runScriptInWorker('return 1 + 1;', oneTool(callTool), limits, createScriptSlots(2));
     expect(after).toMatchObject({ ok: true, value: 2 });
+  });
+
+  it('turns tool results that cannot cross to the worker, and host failures, into script errors', async () => {
+    const deep = vi.fn(async () => {
+      let value: unknown = 1;
+      for (let index = 0; index < 20_000; index += 1) value = [value];
+      return value;
+    });
+    const deepOutcome = await runScriptInWorker(
+      `try { await call('s', 't', {}); return 'delivered'; } catch (error) { return 'error: ' + error.message; }`,
+      oneTool(deep),
+      { ...limits, timeoutMs: 5_000 },
+      createScriptSlots(1)
+    );
+    expect(deepOutcome).toMatchObject({ ok: true, value: expect.stringMatching(/^(error: |delivered)/) });
+
+    const throwing: SandboxHost = {
+      catalog: new Map([['s', ['t']]]),
+      callTool: () => {
+        throw new Error('sync host throw');
+      },
+    };
+    const thrown = await runScriptInWorker(
+      `try { await call('s', 't', {}); } catch (error) { return error.message; }`,
+      throwing,
+      limits,
+      createScriptSlots(1)
+    );
+    expect(thrown).toMatchObject({ ok: true, value: 'sync host throw' });
   });
 
   it('keeps the event loop free while a script spins', async () => {
@@ -750,7 +824,7 @@ describe('code-mode isolation from the serving process', () => {
           ['s', ['then', 'toJSON']],
           ['then', ['x']],
         ]),
-        callTool,
+        callTool: asPayload(callTool),
       },
       limits
     );
@@ -869,6 +943,83 @@ describe('code-mode catalog across requests', () => {
       await client.callTool({ name: 'describe_tool', arguments: { server: 'healthy', tool: 'x'.repeat(1_600_000) } });
       expect(Date.now() - describeStarted).toBeLessThan(1_500);
     } finally {
+      await client.close().catch(() => {});
+      await bridge.close().catch(() => {});
+    }
+  });
+});
+
+describe('code-mode work on the serving thread', () => {
+  it('uses the stale listing without waiting again while a refresh stalls', async () => {
+    let stall = false;
+    const runtime = runtimeFor({
+      healthy: () =>
+        stall
+          ? new Promise<ServerToolInfo[]>(() => {})
+          : Promise.resolve([{ name: 'ping', inputSchema: { type: 'object', properties: {} } }]),
+    });
+    const { client, bridge } = await connectWith(runtime, 2_000);
+    const now = vi.spyOn(Date, 'now');
+    try {
+      await client.callTool({ name: 'search_tools', arguments: { query: 'ping' } });
+      stall = true;
+      const expired = Date.now() + 61_000;
+      now.mockImplementation(() => expired);
+      const durations: number[] = [];
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const started = performance.now();
+        const result = await client.callTool({ name: 'search_tools', arguments: { query: 'ping' } });
+        durations.push(performance.now() - started);
+        expect(JSON.stringify(result)).toContain('mcp.healthy.ping()');
+      }
+      expect(durations[0]).toBeGreaterThanOrEqual(400);
+      expect(durations[1]).toBeLessThan(300);
+      expect(durations[2]).toBeLessThan(300);
+      expect(runtime.listTools.mock.calls.filter(([server]) => server === 'healthy')).toHaveLength(2);
+    } finally {
+      now.mockRestore();
+      await client.close().catch(() => {});
+      await bridge.close().catch(() => {});
+    }
+  });
+
+  it('refuses a tool result too large for the sandbox without parsing it on the serving thread', async () => {
+    const big = JSON.stringify({
+      rows: Array.from({ length: 600_000 }, (_, index) => ({ id: index, name: `row ${index}` })),
+    });
+    const runtime = {
+      listTools: vi.fn(async () => [{ name: 'dump', inputSchema: { type: 'object', properties: {} } }]),
+      callTool: vi.fn(async () => ({ content: [{ type: 'text', text: big }] })),
+    };
+    const bridge = createBridgeServer({
+      runtime,
+      definitions: [keepAlive('healthy')],
+      servers: ['healthy'],
+      codeMode: true,
+      codeModeLimits: { timeoutMs: 10_000, memoryBytes: 32 * 1024 * 1024 },
+    });
+    const client = new Client({ name: 'code-mode-big', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([bridge.connect(serverTransport), client.connect(clientTransport)]);
+    let last = performance.now();
+    let worstGap = 0;
+    const interval = setInterval(() => {
+      const now = performance.now();
+      worstGap = Math.max(worstGap, now - last);
+      last = now;
+    }, 10);
+    try {
+      expect(big.length).toBeGreaterThan(8 * 1024 * 1024);
+      const result = (await client.callTool({
+        name: 'execute',
+        arguments: {
+          code: `try { await mcp.healthy.dump(); return 'got it'; } catch (error) { return error.message; }`,
+        },
+      })) as { content: { text: string }[] };
+      expect(result.content[0]?.text).toContain(`returned ${big.length} characters of text, more than a script`);
+      expect(worstGap).toBeLessThan(100);
+    } finally {
+      clearInterval(interval);
       await client.close().catch(() => {});
       await bridge.close().catch(() => {});
     }

@@ -5,6 +5,7 @@ export interface WorkerRun {
   readonly code: string;
   readonly catalog: [string, string[]][];
   readonly limits: SandboxLimits;
+  readonly deadline: number;
 }
 
 export type WorkerRequest =
