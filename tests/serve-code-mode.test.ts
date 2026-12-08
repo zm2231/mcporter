@@ -649,6 +649,13 @@ describe('code-mode helpers', () => {
       'x returned a result larger than the 125-character limit'
     );
     expect(() => convert({ toolResult: 'z'.repeat(300) })).toThrow('125-character limit');
+    const flags = { flags: Array(20).fill(true) };
+    expect(JSON.stringify(flags).length).toBeLessThan(125);
+    expect(convert({ structuredContent: flags })).toEqual({ kind: 'value', value: flags });
+    const manyBlocks = Array.from({ length: 500_000 }, () => ({ type: 'text', text: 'x' }));
+    const started = performance.now();
+    expect(() => convert({ content: manyBlocks })).toThrow('125-character limit');
+    expect(performance.now() - started).toBeLessThan(50);
   });
 
   it('parses JSON tool text inside the sandbox, and keeps invalid JSON as text', async () => {

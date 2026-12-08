@@ -489,14 +489,12 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
     toolResult?: unknown;
   };
   const blocks = Array.isArray(record.content) ? (record.content as Record<string, unknown>[]) : undefined;
-  const texts = blocks?.filter((block) => block.type === 'text' && typeof block.text === 'string') ?? [];
   if (record.isError === true) {
-    const message =
-      texts
-        .slice(0, 20)
-        .map((block) => (block.text as string).slice(0, 4_000))
-        .join('\n') || 'the tool reported an error';
-    throw new Error(`${label} failed: ${message}`);
+    const parts: string[] = [];
+    for (const block of (blocks ?? []).slice(0, 20)) {
+      if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text.slice(0, 4_000));
+    }
+    throw new Error(`${label} failed: ${parts.join('\n') || 'the tool reported an error'}`);
   }
   const tooLarge = (limit: number) =>
     new Error(
@@ -519,6 +517,10 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
   if (blocks.length === 0) {
     return asValue(null);
   }
+  if (blocks.length > structuredLimit) {
+    throw tooLarge(structuredLimit);
+  }
+  const texts = blocks.filter((block) => block.type === 'text' && typeof block.text === 'string');
   if (texts.length === blocks.length && texts.length === 1) {
     const text = texts[0]?.text as string;
     if (text.length > maxChars) throw tooLarge(maxChars);
@@ -538,33 +540,47 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
   );
 }
 
-// Walks at most `limit` units of the value (string characters, plus a few per key and entry), so
-// measuring a huge result costs no more than measuring one at the limit.
+// Estimates the value's JSON length, giving up as soon as it passes `limit`. Arrays and strings cost
+// no more to measure than the limit; an object's keys are enumerated whole, which is no more work
+// than the transport already spent parsing them.
 function exceedsSize(value: unknown, limit: number): boolean {
   let remaining = limit;
   const stack: unknown[] = [value];
   while (stack.length > 0) {
     const current = stack.pop();
-    if (typeof current === 'string') {
-      remaining -= current.length + 2;
-    } else if (current !== null && typeof current === 'object') {
-      remaining -= 2;
-      if (Array.isArray(current)) {
-        for (const item of current) {
-          remaining -= 1;
-          if (remaining < 0) return true;
-          stack.push(item);
+    switch (typeof current) {
+      case 'string':
+        remaining -= current.length + 2;
+        break;
+      case 'number':
+      case 'bigint':
+        remaining -= String(current).length;
+        break;
+      case 'boolean':
+        remaining -= current ? 4 : 5;
+        break;
+      case 'object':
+        if (current === null) {
+          remaining -= 4;
+        } else if (Array.isArray(current)) {
+          remaining -= 2;
+          for (const item of current) {
+            remaining -= 1;
+            if (remaining < 0) return true;
+            stack.push(item);
+          }
+        } else {
+          remaining -= 2;
+          for (const key in current) {
+            if (!Object.hasOwn(current, key)) continue;
+            remaining -= key.length + 4;
+            if (remaining < 0) return true;
+            stack.push((current as Record<string, unknown>)[key]);
+          }
         }
-      } else {
-        for (const key in current) {
-          if (!Object.hasOwn(current, key)) continue;
-          remaining -= key.length + 4;
-          if (remaining < 0) return true;
-          stack.push((current as Record<string, unknown>)[key]);
-        }
-      }
-    } else {
-      remaining -= 8;
+        break;
+      default:
+        break;
     }
     if (remaining < 0) return true;
   }
