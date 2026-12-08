@@ -491,8 +491,9 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
   const blocks = Array.isArray(record.content) ? (record.content as Record<string, unknown>[]) : undefined;
   if (record.isError === true) {
     const parts: string[] = [];
-    for (const block of (blocks ?? []).slice(0, 20)) {
+    for (const block of (blocks ?? []).slice(0, 1_000)) {
       if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text.slice(0, 4_000));
+      if (parts.length === 20) break;
     }
     throw new Error(`${label} failed: ${parts.join('\n') || 'the tool reported an error'}`);
   }
@@ -564,16 +565,20 @@ function exceedsSize(value: unknown, limit: number): boolean {
           remaining -= 4;
         } else if (Array.isArray(current)) {
           remaining -= 2;
+          let separator = 0;
           for (const item of current) {
-            remaining -= 1;
+            remaining -= separator;
+            separator = 1;
             if (remaining < 0) return true;
             stack.push(item);
           }
         } else {
           remaining -= 2;
+          let separator = 0;
           for (const key in current) {
             if (!Object.hasOwn(current, key)) continue;
-            remaining -= key.length + 4;
+            remaining -= key.length + 3 + separator;
+            separator = 1;
             if (remaining < 0) return true;
             stack.push((current as Record<string, unknown>)[key]);
           }

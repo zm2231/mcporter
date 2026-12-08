@@ -611,6 +611,8 @@ describe('code-mode sandbox budgets', () => {
   });
 });
 
+const STRUCTURED_LIMIT_FACTOR = 8;
+
 function convert(result: unknown) {
   return toScriptValue(result, 'x', 1_000);
 }
@@ -656,6 +658,25 @@ describe('code-mode helpers', () => {
     const started = performance.now();
     expect(() => convert({ content: manyBlocks })).toThrow('125-character limit');
     expect(performance.now() - started).toBeLessThan(50);
+    for (const value of [{ a: [true, false, null, 12, 'xy'] }, { nested: { deep: [[1], [2, 3]] }, k: 'v' }]) {
+      const json = JSON.stringify(value).length;
+      expect(toScriptValue({ structuredContent: value }, 'x', json * STRUCTURED_LIMIT_FACTOR)).toEqual({
+        kind: 'value',
+        value,
+      });
+      expect(() => toScriptValue({ structuredContent: value }, 'x', (json - 1) * STRUCTURED_LIMIT_FACTOR)).toThrow(
+        'character limit'
+      );
+    }
+    expect(() =>
+      convert({
+        isError: true,
+        content: [
+          ...Array.from({ length: 25 }, () => ({ type: 'image', data: 'AAAA' })),
+          { type: 'text', text: 'token expired' },
+        ],
+      })
+    ).toThrow('x failed: token expired');
   });
 
   it('parses JSON tool text inside the sandbox, and keeps invalid JSON as text', async () => {
