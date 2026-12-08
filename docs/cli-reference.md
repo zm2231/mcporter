@@ -77,7 +77,7 @@ List accepts one target. Extra targets and unknown options fail with a usage err
   - `--no-oauth` – never start an interactive OAuth flow; use cached
     tokens only while keeping eligible connections pooled.
 
-## `mcporter serve [--servers a,b,c] [--stdio | --http <port>]`
+## `mcporter serve [--servers a,b,c] [--stdio | --http <port>] [--code-mode]`
 
 - Exposes daemon-managed keep-alive servers as one MCP server for clients that
   consume MCP over stdio or Streamable HTTP.
@@ -104,6 +104,49 @@ List accepts one target. Extra targets and unknown options fail with a usage err
   - `--host <host>` – override the HTTP bind host when you intentionally need a
     non-local listener.
   - `--servers <csv>` – expose only the listed keep-alive server names.
+  - `--code-mode` – publish three tools instead of every served tool (see
+    below).
+
+### Code mode
+
+With `--code-mode`, the bridge publishes `search_tools`, `describe_tool` and
+`execute` in place of the served servers' tools, so a client's context holds
+three tool definitions however many servers and tools are behind them.
+
+- `search_tools({ query, limit? })` ranks tools by name, server and
+  description and returns call signatures such as
+  `mcp.linear.list_issues(args?: { assignee?: string; limit?: number })`. An
+  empty query lists every tool.
+- `describe_tool({ server, tool })` returns the full description and the
+  input and output JSON schemas.
+- `execute({ code })` runs `code` as the body of an async JavaScript function.
+  `mcp.<server>.<tool>(args)` (or `mcp["server-name"]` and
+  `call(server, tool, args)`) calls a served tool through the daemon and
+  resolves to its structured content, else its text, parsed as JSON when it
+  is JSON. A tool error throws. `searchTools` and `describeTool` are available
+  inside the script, and `console.*` lines come back with the result. Only the
+  script's return value and logs enter the client's context, cut from the
+  middle past the output limit.
+
+Scripts run in QuickJS compiled to WebAssembly, one fresh instance per
+`execute` call. A script has no filesystem, network, process, timer, `require`
+or `import` access: the served tools are its only way out, so code mode grants
+a client nothing beyond the tools the bridge already serves. Nothing persists
+between calls.
+
+| Limit                                           | Default   | Environment variable                  |
+| ----------------------------------------------- | --------- | ------------------------------------- |
+| Wall-clock time per script, tool calls included | 120000 ms | `MCPORTER_CODE_MODE_TIMEOUT_MS`       |
+| Sandbox memory                                  | 64 MB     | `MCPORTER_CODE_MODE_MEMORY_MB`        |
+| Tool calls per script                           | 200       | `MCPORTER_CODE_MODE_MAX_TOOL_CALLS`   |
+| Characters returned                             | 24000     | `MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS` |
+
+A script that runs past its time is stopped, but tool calls it already started
+keep running on their servers. Each tool call receives the time the script has
+left as its timeout. Image and audio blocks in a tool's result reach the
+script with their data replaced by a size note.
+
+On `/mcp/<server>`, code mode is scoped to that one server.
 
 ## `mcporter generate-cli`
 

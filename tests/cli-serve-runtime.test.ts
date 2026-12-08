@@ -87,6 +87,7 @@ describe('serve command runtime wiring', () => {
       runtime: createKeepAliveRuntimeMock.mock.results[0]?.value,
       definitions: expect.arrayContaining([expect.objectContaining({ name: 'alpha' })]),
       servers: ['alpha'],
+      codeMode: false,
     });
     expect(closeMock).toHaveBeenCalledTimes(1);
   });

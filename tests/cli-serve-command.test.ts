@@ -8,6 +8,7 @@ describe('serve command arguments', () => {
       port: undefined,
       host: undefined,
       servers: ['alpha', 'beta'],
+      codeMode: false,
     });
   });
 
@@ -17,6 +18,7 @@ describe('serve command arguments', () => {
       port: 3210,
       host: 'localhost',
       servers: undefined,
+      codeMode: false,
     });
   });
 
@@ -26,7 +28,13 @@ describe('serve command arguments', () => {
       port: 3210,
       host: '0.0.0.0',
       servers: undefined,
+      codeMode: false,
     });
+  });
+
+  it('enables code mode in either transport', () => {
+    expect(parseServeArgs(['--code-mode'])).toMatchObject({ mode: 'stdio', codeMode: true });
+    expect(parseServeArgs(['--http', '0', '--code-mode'])).toMatchObject({ mode: 'http', codeMode: true });
   });
 
   it('rejects invalid ports', () => {

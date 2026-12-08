@@ -17,6 +17,7 @@ interface ParsedServeArgs {
   readonly port?: number;
   readonly host?: string;
   readonly servers?: string[];
+  readonly codeMode: boolean;
 }
 
 export async function handleServeCli(args: string[], options: ServeCliOptions): Promise<void> {
@@ -65,6 +66,7 @@ export async function handleServeCli(args: string[], options: ServeCliOptions): 
         runtime,
         definitions,
         servers: selectedServers,
+        codeMode: parsed.codeMode,
         port: parsed.port ?? 0,
         host: parsed.host,
       });
@@ -90,6 +92,7 @@ export async function handleServeCli(args: string[], options: ServeCliOptions): 
       runtime,
       definitions,
       servers: selectedServers,
+      codeMode: parsed.codeMode,
     });
   } finally {
     await runtime.close().catch(() => {});
@@ -105,7 +108,9 @@ Flags:
   --servers <csv>  Restrict the bridge to the listed keep-alive server names.
   --stdio          Serve MCP over stdio (default).
   --http <port>    Serve MCP Streamable HTTP on /mcp and /mcp/<server>.
-  --host <host>    Host for --http (default: ${DEFAULT_SERVE_HTTP_HOST}).`);
+  --host <host>    Host for --http (default: ${DEFAULT_SERVE_HTTP_HOST}).
+  --code-mode      Expose search_tools, describe_tool and execute instead of every tool:
+                   clients find tools by search and call them from sandboxed JavaScript.`);
 }
 
 export function parseServeArgs(args: string[]): ParsedServeArgs {
@@ -113,6 +118,7 @@ export function parseServeArgs(args: string[]): ParsedServeArgs {
   let port: number | undefined;
   let host: string | undefined;
   let servers: string[] | undefined;
+  let codeMode = false;
   let explicitStdio = false;
   let explicitHttp = false;
 
@@ -156,6 +162,10 @@ export function parseServeArgs(args: string[]): ParsedServeArgs {
       servers = parseServerList(token.slice('--servers='.length));
       continue;
     }
+    if (token === '--code-mode') {
+      codeMode = true;
+      continue;
+    }
     if (token === '--host') {
       const value = args[index + 1];
       if (!value) {
@@ -182,7 +192,7 @@ export function parseServeArgs(args: string[]): ParsedServeArgs {
     throw new CliUsageError("Flag '--host' can only be used with '--http'.");
   }
 
-  return { mode, port, host, servers };
+  return { mode, port, host, servers, codeMode };
 }
 
 function parsePort(value: string): number {

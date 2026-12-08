@@ -15,6 +15,7 @@ import { serveStdio as serveMcpStdio } from '@modelcontextprotocol/server/stdio'
 import type { ServerDefinition } from './config.js';
 import { isKeepAliveServer } from './lifecycle.js';
 import type { Runtime } from './runtime.js';
+import { createCodeModeTools, type CodeModeLimits } from './serve-code-mode.js';
 import { MCPORTER_VERSION } from './version.js';
 
 export interface ServeOptions {
@@ -22,6 +23,8 @@ export interface ServeOptions {
   readonly definitions: readonly ServerDefinition[];
   readonly servers?: readonly string[];
   readonly bare?: boolean;
+  readonly codeMode?: boolean;
+  readonly codeModeLimits?: Partial<CodeModeLimits>;
 }
 
 export interface ServeStdioOptions extends ServeOptions {}
@@ -163,11 +166,32 @@ export function createBridgeServer(options: ServeOptions): McpServer {
       capabilities: {
         tools: {},
       } satisfies ServerCapabilities,
-      instructions: bare
-        ? `MCPorter bridge exposing the '${firstServed.name}' server.`
-        : 'MCPorter bridge exposing daemon-managed MCP servers. Tool names are namespaced as server__tool.',
+      instructions: options.codeMode
+        ? `MCPorter code-mode bridge for ${servedServers.map((served) => `'${served.name}'`).join(', ')}. Find tools with search_tools, then call them from JavaScript with execute.`
+        : bare
+          ? `MCPorter bridge exposing the '${firstServed.name}' server.`
+          : 'MCPorter bridge exposing daemon-managed MCP servers. Tool names are namespaced as server__tool.',
     }
   );
+  if (options.codeMode) {
+    const codeMode = createCodeModeTools({
+      runtime: options.runtime,
+      servers: servedServers.map((served) => served.name),
+      limits: options.codeModeLimits,
+    });
+    server.server.setRequestHandler(
+      'tools/list',
+      async () => ({ tools: await codeMode.list() }) satisfies ListToolsResult
+    );
+    server.server.setRequestHandler('tools/call', async (request) => {
+      const result = await codeMode.call(request.params.name, request.params.arguments);
+      if (!result) {
+        throw new McpError(ErrorCode.InvalidParams, `Unknown tool '${request.params.name}'.`);
+      }
+      return result;
+    });
+    return server;
+  }
   const advertisedOutputSchemas = new Map<string, Tool['outputSchema']>();
   const listRuntimeTools = (serverName: string) =>
     options.runtime.listTools(serverName, {

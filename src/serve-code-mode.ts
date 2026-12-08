@@ -1,0 +1,455 @@
+import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
+import { extractOptions } from './cli/generate/tools.js';
+import { chooseClosestIdentifier } from './cli/identifier-helpers.js';
+import { formatParameterObjectType } from './cli/list-signature.js';
+import { runSandboxedScript, type SandboxLimits, type SandboxOutcome } from './code-sandbox.js';
+import type { Runtime, ServerToolInfo } from './runtime.js';
+
+export const CODE_MODE_TOOL_NAMES = {
+  search: 'search_tools',
+  describe: 'describe_tool',
+  execute: 'execute',
+} as const;
+
+export interface CodeModeOptions {
+  readonly runtime: Pick<Runtime, 'listTools' | 'callTool'>;
+  readonly servers: readonly string[];
+  readonly limits?: Partial<CodeModeLimits>;
+}
+
+export interface CodeModeLimits extends SandboxLimits {
+  readonly maxOutputChars: number;
+}
+
+export interface CodeModeTools {
+  list(): Promise<Tool[]>;
+  call(name: string, args: Record<string, unknown> | undefined): Promise<CallToolResult | undefined>;
+}
+
+interface CatalogEntry {
+  readonly server: string;
+  readonly tool: ServerToolInfo;
+  readonly access: string;
+  readonly signature: string;
+}
+
+export interface Catalog {
+  readonly entries: CatalogEntry[];
+  readonly unavailable: { server: string; reason: string }[];
+}
+
+export interface ToolSearchHit {
+  readonly server: string;
+  readonly tool: string;
+  readonly signature: string;
+  readonly description: string;
+}
+
+const DEFAULT_SEARCH_LIMIT = 10;
+const MAX_SEARCH_LIMIT = 50;
+const SUMMARY_CHARS = 160;
+const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+export function resolveCodeModeLimits(
+  overrides: Partial<CodeModeLimits> = {},
+  env: NodeJS.ProcessEnv = process.env
+): CodeModeLimits {
+  return {
+    timeoutMs: overrides.timeoutMs ?? readPositiveInt(env.MCPORTER_CODE_MODE_TIMEOUT_MS) ?? 120_000,
+    memoryBytes: overrides.memoryBytes ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MEMORY_MB) ?? 64) * 1024 * 1024,
+    maxToolCalls: overrides.maxToolCalls ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TOOL_CALLS) ?? 200,
+    maxOutputChars: overrides.maxOutputChars ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS) ?? 24_000,
+  };
+}
+
+export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
+  const limits = resolveCodeModeLimits(options.limits);
+  const loadCatalog = () => buildCatalog(options.runtime, options.servers);
+
+  return {
+    async list() {
+      const catalog = await loadCatalog();
+      if (catalog.entries.length === 0 && catalog.unavailable.length > 0) {
+        throw new Error(catalog.unavailable.map((entry) => `${entry.server}: ${entry.reason}`).join('; '));
+      }
+      return codeModeToolDefinitions(catalog);
+    },
+
+    async call(name, args = {}) {
+      switch (name) {
+        case CODE_MODE_TOOL_NAMES.search: {
+          const catalog = await loadCatalog();
+          const query = typeof args.query === 'string' ? args.query : '';
+          const limit = typeof args.limit === 'number' ? args.limit : undefined;
+          return textResult(renderSearch(catalog, query, limit));
+        }
+        case CODE_MODE_TOOL_NAMES.describe: {
+          const catalog = await loadCatalog();
+          const described = describeEntry(catalog, stringArg(args.server), stringArg(args.tool));
+          return 'error' in described ? textResult(described.error, true) : textResult(described.text);
+        }
+        case CODE_MODE_TOOL_NAMES.execute: {
+          if (typeof args.code !== 'string' || args.code.trim() === '') {
+            return textResult('execute needs `code`: the body of an async JavaScript function.', true);
+          }
+          const catalog = await loadCatalog();
+          const outcome = await executeScript(options.runtime, catalog, args.code, limits);
+          return renderOutcome(outcome, limits.maxOutputChars);
+        }
+        default:
+          return undefined;
+      }
+    },
+  };
+}
+
+async function buildCatalog(runtime: CodeModeOptions['runtime'], servers: readonly string[]): Promise<Catalog> {
+  const listed = await Promise.all(
+    servers.map(async (server) => {
+      try {
+        const tools = (await runtime.listTools(server, {
+          includeSchema: true,
+          autoAuthorize: true,
+        })) as ServerToolInfo[];
+        return { server, tools };
+      } catch (error) {
+        console.warn(`[mcporter] serve: skipping tools from '${server}': ${describeError(error)}`);
+        return { server, error: describeError(error) };
+      }
+    })
+  );
+  const entries: CatalogEntry[] = [];
+  const unavailable: Catalog['unavailable'] = [];
+  for (const result of listed) {
+    if ('error' in result) {
+      unavailable.push({ server: result.server, reason: result.error ?? 'unavailable' });
+      continue;
+    }
+    for (const tool of result.tools) {
+      const access = `mcp${propertyAccess(result.server)}${propertyAccess(tool.name)}`;
+      const params = formatParameterObjectType(extractOptions(tool));
+      const allOptional = extractOptions(tool).every((option) => !option.required);
+      const signature = params ? `${access}(args${allOptional ? '?' : ''}: ${params})` : `${access}()`;
+      entries.push({ server: result.server, tool, access, signature });
+    }
+  }
+  return { entries, unavailable };
+}
+
+function codeModeToolDefinitions(catalog: Catalog): Tool[] {
+  const counts = new Map<string, number>();
+  for (const entry of catalog.entries) counts.set(entry.server, (counts.get(entry.server) ?? 0) + 1);
+  const serverList = [...counts.entries()].map(([server, count]) => `${server} (${count})`).join(', ');
+  const unavailable =
+    catalog.unavailable.length > 0
+      ? ` Not reachable right now: ${catalog.unavailable.map((entry) => entry.server).join(', ')}.`
+      : '';
+
+  return [
+    {
+      name: CODE_MODE_TOOL_NAMES.search,
+      description: [
+        `Find tools across the served MCP servers by words from their name or description. Servers (tool count): ${serverList}.${unavailable}`,
+        `Each hit is a call signature for ${CODE_MODE_TOOL_NAMES.execute}, e.g. mcp.server.tool(args: { query: string; limit?: number }), and a one-line summary.`,
+        `An empty query lists every tool.`,
+      ].join(' '),
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Words to match against tool names, servers and descriptions.' },
+          limit: {
+            type: 'number',
+            description: `Most hits to return (default ${DEFAULT_SEARCH_LIMIT}, max ${MAX_SEARCH_LIMIT}).`,
+          },
+        },
+      },
+    },
+    {
+      name: CODE_MODE_TOOL_NAMES.describe,
+      description: `A tool's full description, call signature, and input and output JSON schemas.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          server: { type: 'string' },
+          tool: { type: 'string' },
+        },
+        required: ['server', 'tool'],
+      },
+    },
+    {
+      name: CODE_MODE_TOOL_NAMES.execute,
+      description: EXECUTE_DESCRIPTION,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          code: {
+            type: 'string',
+            description: 'The body of an async JavaScript function. Use await, and return the value you want back.',
+          },
+        },
+        required: ['code'],
+      },
+    },
+  ];
+}
+
+const EXECUTE_DESCRIPTION = `Run JavaScript that calls the served MCP tools, and get back only what it returns.
+
+Use it to chain, loop over and filter tool calls in one step instead of one call per turn: the intermediate results stay in the script and never enter your context. Find tools with ${CODE_MODE_TOOL_NAMES.search} first; its signatures are the calls to write here.
+
+The code is the body of an async function:
+  const issues = await mcp.linear.list_issues({ assignee: 'me' });
+  const open = issues.filter((issue) => issue.state !== 'Done');
+  return open.map((issue) => issue.title);
+
+Calling tools:
+- mcp.<server>.<tool>(args) calls a tool; use mcp["server-name"] for names that aren't identifiers. call(server, tool, args) does the same with names as strings.
+- A call resolves to the tool's structured content when it has one, else its text, parsed as JSON when it is JSON. Several text blocks come back as an array of strings; images and other blocks as objects with their type.
+- A call that fails throws an Error with the tool's message. Run independent calls together with Promise.all.
+- searchTools(query, limit) and describeTool(server, tool) work inside the script too.
+
+The script runs in an isolated JavaScript sandbox: no filesystem, network, process, timers, require or import. It reaches the outside only through these tools. console.log lines come back with the result. Each call starts fresh: nothing carries over to the next one.`;
+
+async function executeScript(
+  runtime: CodeModeOptions['runtime'],
+  catalog: Catalog,
+  code: string,
+  limits: CodeModeLimits
+): Promise<SandboxOutcome> {
+  const toolNames: Record<string, string[]> = {};
+  for (const entry of catalog.entries) (toolNames[entry.server] ??= []).push(entry.tool.name);
+  return await runSandboxedScript(
+    code,
+    {
+      catalog: toolNames,
+      async callTool(server, tool, args, timeoutMs) {
+        const result = await runtime.callTool(server, tool, { args, timeoutMs });
+        return toScriptValue(result, `${server}.${tool}`);
+      },
+      async lookup(kind, args) {
+        if (kind === 'search') {
+          const [query, limit] = args;
+          return searchCatalog(
+            catalog,
+            typeof query === 'string' ? query : '',
+            typeof limit === 'number' ? limit : undefined
+          );
+        }
+        const [server, tool] = args;
+        const described = describeEntry(catalog, stringArg(server), stringArg(tool));
+        if ('error' in described) throw new Error(described.error);
+        return described.data;
+      },
+    },
+    limits
+  );
+}
+
+export function searchCatalog(catalog: Catalog, query: string, limit = DEFAULT_SEARCH_LIMIT): ToolSearchHit[] {
+  const max = Math.min(Math.max(1, Math.floor(limit)), MAX_SEARCH_LIMIT);
+  const terms = tokenize(query);
+  const scored = catalog.entries
+    .map((entry) => ({ entry, score: terms.length === 0 ? 1 : scoreEntry(entry, terms) }))
+    .filter((candidate) => candidate.score > 0)
+    .toSorted((first, second) => second.score - first.score);
+  return scored.slice(0, terms.length === 0 ? catalog.entries.length : max).map(({ entry }) => ({
+    server: entry.server,
+    tool: entry.tool.name,
+    signature: entry.signature,
+    description: summarize(entry.tool.description),
+  }));
+}
+
+function scoreEntry(entry: CatalogEntry, terms: string[]): number {
+  const nameWords = tokenize(entry.tool.name);
+  const serverWords = tokenize(entry.server);
+  const description = (entry.tool.description ?? '').toLowerCase();
+  let score = 0;
+  let matched = 0;
+  for (const term of terms) {
+    let termScore = 0;
+    if (nameWords.includes(term)) termScore += 6;
+    else if (nameWords.some((word) => word.startsWith(term) || term.startsWith(word))) termScore += 4;
+    else if (entry.tool.name.toLowerCase().includes(term)) termScore += 3;
+    if (serverWords.includes(term) || entry.server.toLowerCase().includes(term)) termScore += 3;
+    if (description.includes(term)) termScore += 1;
+    if (termScore > 0) matched += 1;
+    score += termScore;
+  }
+  return matched === 0 ? 0 : score * (matched / terms.length);
+}
+
+function tokenize(text: string): string[] {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 0);
+}
+
+function renderSearch(catalog: Catalog, query: string, limit: number | undefined): string {
+  const hits = searchCatalog(catalog, query, limit);
+  const lines = hits.map((hit) => (hit.description ? `${hit.signature}\n  ${hit.description}` : hit.signature));
+  if (catalog.unavailable.length > 0) {
+    lines.push(
+      `Not searched (server unreachable): ${catalog.unavailable.map((entry) => `${entry.server} (${entry.reason})`).join('; ')}`
+    );
+  }
+  if (hits.length === 0) {
+    return [`No tools match "${query}".`, ...lines].join('\n');
+  }
+  return lines.join('\n');
+}
+
+function describeEntry(
+  catalog: Catalog,
+  server: string,
+  tool: string
+): { text: string; data: Record<string, unknown> } | { error: string } {
+  const serverEntries = catalog.entries.filter((entry) => entry.server === server);
+  if (serverEntries.length === 0) {
+    const servers = [...new Set(catalog.entries.map((entry) => entry.server))];
+    const guess = chooseClosestIdentifier(server, servers);
+    return { error: `No server '${server}' is served here.${guess ? ` Did you mean '${guess.value}'?` : ''}` };
+  }
+  const entry = serverEntries.find((candidate) => candidate.tool.name === tool);
+  if (!entry) {
+    const guess = chooseClosestIdentifier(
+      tool,
+      serverEntries.map((candidate) => candidate.tool.name)
+    );
+    return { error: `Server '${server}' has no tool '${tool}'.${guess ? ` Did you mean '${guess.value}'?` : ''}` };
+  }
+  const data = {
+    server: entry.server,
+    tool: entry.tool.name,
+    signature: entry.signature,
+    description: entry.tool.description ?? '',
+    inputSchema: entry.tool.inputSchema ?? { type: 'object' },
+    ...(entry.tool.outputSchema ? { outputSchema: entry.tool.outputSchema } : {}),
+  };
+  const text = [
+    entry.signature,
+    '',
+    entry.tool.description ?? '(no description)',
+    '',
+    `Input schema: ${JSON.stringify(data.inputSchema, null, 2)}`,
+    ...(entry.tool.outputSchema ? ['', `Output schema: ${JSON.stringify(entry.tool.outputSchema, null, 2)}`] : []),
+  ].join('\n');
+  return { text, data };
+}
+
+export function toScriptValue(result: unknown, label: string): unknown {
+  if (!result || typeof result !== 'object') {
+    return result;
+  }
+  const record = result as {
+    isError?: unknown;
+    content?: unknown;
+    structuredContent?: unknown;
+    toolResult?: unknown;
+  };
+  const blocks = Array.isArray(record.content) ? (record.content as Record<string, unknown>[]) : undefined;
+  const texts = blocks?.filter((block) => block.type === 'text' && typeof block.text === 'string') ?? [];
+  if (record.isError === true) {
+    const message = texts.map((block) => block.text as string).join('\n') || 'the tool reported an error';
+    throw new Error(`${label} failed: ${message}`);
+  }
+  if (record.structuredContent !== undefined) {
+    return record.structuredContent;
+  }
+  if ('toolResult' in record && !blocks) {
+    return record.toolResult;
+  }
+  if (!blocks) {
+    return result;
+  }
+  if (blocks.length === 0) {
+    return null;
+  }
+  if (texts.length === blocks.length) {
+    if (texts.length === 1) {
+      return parseMaybeJson(texts[0]?.text as string);
+    }
+    return texts.map((block) => block.text as string);
+  }
+  return blocks.map((block) => {
+    if (block.type === 'text') return block.text;
+    if ((block.type === 'image' || block.type === 'audio') && typeof block.data === 'string') {
+      return Object.assign({}, block, { data: `[${block.type} omitted: ${block.data.length} base64 chars]` });
+    }
+    return block;
+  });
+}
+
+function parseMaybeJson(text: string): unknown {
+  const trimmed = text.trim();
+  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) {
+    return text;
+  }
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+export function renderOutcome(outcome: SandboxOutcome, maxChars: number): CallToolResult {
+  const sections: string[] = [];
+  if (outcome.logs.length > 0) {
+    sections.push(
+      `Logs:\n${outcome.logs.map((entry) => (entry.level === 'log' ? entry.text : `[${entry.level}] ${entry.text}`)).join('\n')}`
+    );
+  }
+  if (outcome.ok) {
+    sections.push(`Result:\n${formatValue(outcome.value)}`);
+  } else {
+    sections.push(`Error:\n${outcome.error}`);
+  }
+  return textResult(truncateMiddle(sections.join('\n\n'), maxChars), !outcome.ok);
+}
+
+function formatValue(value: unknown): string {
+  if (value === undefined) return 'undefined (the script returned nothing)';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value, null, 2);
+}
+
+export function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const keep = Math.max(0, maxChars - 80);
+  const head = text.slice(0, Math.ceil(keep * 0.6));
+  const tail = text.slice(text.length - Math.floor(keep * 0.4));
+  return `${head}\n…[${text.length - head.length - tail.length} characters cut: return less, or filter in the script]…\n${tail}`;
+}
+
+function textResult(text: string, isError = false): CallToolResult {
+  return isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] };
+}
+
+function summarize(description: string | undefined): string {
+  if (!description) return '';
+  const firstLine = description.trim().split(/\n/)[0] ?? '';
+  const sentence = /^(.+?[.!?])(\s|$)/.exec(firstLine)?.[1] ?? firstLine;
+  return sentence.length > SUMMARY_CHARS ? `${sentence.slice(0, SUMMARY_CHARS - 1)}…` : sentence;
+}
+
+function propertyAccess(name: string): string {
+  return IDENTIFIER.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
+}
+
+function stringArg(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function readPositiveInt(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

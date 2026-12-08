@@ -2,6 +2,7 @@
 
 ## [0.17.3] - Unreleased
 
+- Add `mcporter serve --code-mode`: clients get `search_tools`, `describe_tool` and `execute` instead of every served tool, and call tools from JavaScript that runs in a QuickJS WebAssembly sandbox with no filesystem, network or process access.
 - Recheck Windows process exit after a termination `EPERM` race and retain live-process permission failures during transport cleanup.
 - Allow OAuth callbacks to listen on an independent local address with `oauthCallbackListen`, preserving the exact forwarded redirect URI and existing state/PKCE checks. Thanks @simonepri (#502).
 - Add a Mobilebox example: start a cloud Android phone, act on its screen and delete it over hosted HTTP MCP with an API key. Thanks @Musti7even (#526).
