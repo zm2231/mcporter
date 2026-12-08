@@ -71,8 +71,8 @@
     "crabbox:warmup": "crabbox warmup"
   },
   "dependencies": {
+    "@earendil-works/pi-codemode": "1.8.0",
     "@iarna/toml": "^2.2.5",
-    "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
     "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/server": "^2.4.0",
     "acorn": "^8.19.0",
@@ -81,7 +81,6 @@
     "jose": "^6.2.19",
     "jsonc-parser": "^3.3.1",
     "ora": "^9.4.1",
-    "quickjs-emscripten-core": "0.32.0",
     "rolldown": "1.4.0",
     "zod": "^4.6.7"
   },

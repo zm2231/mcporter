@@ -98,8 +98,8 @@ async function main(): Promise<void> {
   fs.writeFileSync(entryPath, createCompiledEntrypoint(projectRoot, version), 'utf8');
 
   // Code mode runs scripts in a worker thread. A compiled binary serves extra entrypoints relative to
-  // the project root, so src/code-sandbox-runner.ts finds this one at ./src/code-sandbox-worker.ts.
-  const sandboxWorkerPath = path.join(projectRoot, 'src', 'code-sandbox-worker.ts');
+  // the project root, so src/serve-code-mode.ts finds this one at ./src/code-mode-worker.ts.
+  const sandboxWorkerPath = path.join(projectRoot, 'src', 'code-mode-worker.ts');
   const buildArgs = ['build', entryPath, sandboxWorkerPath, '--compile', '--outfile', outputPath];
 
   if (options.minify) {

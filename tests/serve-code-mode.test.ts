@@ -2,12 +2,16 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
-import { runSandboxedScript, type SandboxHost } from '../src/code-sandbox.js';
-import { createScriptSlots, runScriptInWorker } from '../src/code-sandbox-runner.js';
 import type { ServerDefinition } from '../src/config.js';
 import type { Runtime, ServerToolInfo } from '../src/runtime.js';
 import { createBridgeServer, serveHttp } from '../src/serve.js';
-import { renderOutcome, resolveCodeModeLimits, toScriptValue, truncateMiddle } from '../src/serve-code-mode.js';
+import {
+  type CodeModeLimits,
+  createCodeModeTools,
+  resolveCodeModeLimits,
+  toScriptValue,
+  truncateMiddle,
+} from '../src/serve-code-mode.js';
 
 const keepAlive = (name: string): ServerDefinition => ({
   name,
@@ -133,17 +137,19 @@ describe('serve --code-mode', () => {
     try {
       const { text } = await session.text('search_tools', { query: 'issue' });
       const lines = text.split('\n');
-      expect(lines[0]).toBe('mcp.linear.get_issue(args: { id: string })');
+      expect(lines[0]).toBe('tools.linear__get_issue(args: { id: string; }): Promise<{ title?: string; }>');
       expect(lines[1]).toBe('  Get one issue by id.');
-      expect(text).toContain('mcp.linear.list_issues(args?: { assignee?: string; limit?: number })');
+      expect(text).toContain(
+        'tools.linear__list_issues(args: { assignee?: string; limit?: number; }): Promise<unknown>'
+      );
       expect(text).not.toContain('take_screenshot');
       expect(text).toContain('Not searched (server unreachable): broken (needs OAuth)');
 
       const screenshot = await session.text('search_tools', { query: 'screenshot' });
-      expect(screenshot.text).toContain('mcp["chrome-devtools"].take_screenshot()');
+      expect(screenshot.text).toContain('tools.chrome_devtools__take_screenshot(');
 
       const all = await session.text('search_tools', { query: '' });
-      expect(all.text.match(/^mcp/gm)).toHaveLength(3);
+      expect(all.text.match(/^tools\./gm)).toHaveLength(3);
     } finally {
       await session.close();
     }
@@ -153,7 +159,7 @@ describe('serve --code-mode', () => {
     const session = await connect();
     try {
       const described = await session.text('describe_tool', { server: 'linear', tool: 'get_issue' });
-      expect(described.text).toContain('mcp.linear.get_issue(args: { id: string })');
+      expect(described.text).toContain('tools.linear__get_issue(args: { id: string; }): Promise<{ title?: string; }>');
       expect(described.text).toContain('"required": [\n    "id"\n  ]');
       expect(described.text).toContain('Output schema');
 
@@ -172,9 +178,9 @@ describe('serve --code-mode', () => {
     try {
       const result = await session.text('execute', {
         code: `
-          const issues = await mcp.linear.list_issues({ assignee: 'me' });
+          const issues = await tools.linear__list_issues({ assignee: 'me' });
           const details = await Promise.all(
-            issues.filter((issue) => issue.state !== 'Done').map((issue) => call('linear', 'get_issue', { id: issue.id }))
+            issues.filter((issue) => issue.state !== 'Done').map((issue) => tools.linear__get_issue({ id: issue.id }))
           );
           console.log('open:', details.length);
           return details.map((issue) => issue.title);
@@ -198,11 +204,11 @@ describe('serve --code-mode', () => {
     const session = await connect();
     try {
       const caught = await session.text('execute', {
-        code: `try { await mcp.linear.get_issue({ id: 'missing' }); } catch (error) { return 'caught: ' + error.message; }`,
+        code: `try { await tools.linear__get_issue({ id: 'missing' }); } catch (error) { return 'caught: ' + error.message; }`,
       });
       expect(caught.text).toBe('Result:\ncaught: linear.get_issue failed: Issue not found');
 
-      const uncaught = await session.text('execute', { code: `await mcp.linear.get_issue({ id: 'missing' });` });
+      const uncaught = await session.text('execute', { code: `await tools.linear__get_issue({ id: 'missing' });` });
       expect(uncaught.isError).toBe(true);
       expect(uncaught.text).toContain('Error: linear.get_issue failed: Issue not found');
     } finally {
@@ -210,18 +216,40 @@ describe('serve --code-mode', () => {
     }
   });
 
-  it('names unknown servers and tools instead of failing on undefined', async () => {
+  it('names unknown tools instead of failing on undefined', async () => {
     const session = await connect();
     try {
-      const server = await session.text('execute', { code: `return mcp.github;` });
-      expect(server.isError).toBe(true);
-      expect(server.text).toContain("No server 'github' is served here. Servers: linear, chrome-devtools.");
+      const unknown = await session.text('execute', { code: `return tools.github__search;` });
+      expect(unknown.isError).toBe(true);
+      expect(unknown.text).toContain(
+        'tools.github__search does not exist. Available: linear__list_issues, linear__get_issue, chrome_devtools__take_screenshot.'
+      );
 
-      const tool = await session.text('execute', { code: `return await mcp.linear.listIssues();` });
-      expect(tool.text).toContain("Server 'linear' has no tool 'listIssues'. Its tools: list_issues, get_issue.");
+      const near = await session.text('execute', { code: `return await tools.linear__listIssues();` });
+      expect(near.isError).toBe(true);
+      expect(near.text).toContain('tools.linear__listIssues does not exist. Did you mean tools.linear__list_issues?');
 
-      const unreachable = await session.text('execute', { code: `return await call('broken', 'anything', {});` });
-      expect(unreachable.text).toContain("Unknown tool 'broken.anything'.");
+      const nested = await session.text('execute', { code: `return await tools.linear.list_issues({});` });
+      expect(nested.isError).toBe(true);
+      expect(nested.text).toContain('tools.linear does not exist. Did you mean tools.linear__list_issues');
+
+      const unreachable = (await session.client.callTool({
+        name: 'execute',
+        arguments: { code: `return await tools.broken__anything({});` },
+      })) as { content: { type: string; text: string }[]; isError?: boolean };
+      expect(unreachable.isError).toBe(true);
+      expect(unreachable.content).toHaveLength(2);
+      expect(unreachable.content[0]?.text).toContain('tools.broken__anything does not exist.');
+      expect(unreachable.content[1]).toEqual({
+        type: 'text',
+        text: 'Not reachable right now, so not callable: broken (needs OAuth)',
+      });
+
+      const succeeded = (await session.client.callTool({
+        name: 'execute',
+        arguments: { code: `return 1;` },
+      })) as { content: unknown[]; isError?: boolean };
+      expect(succeeded.content).toHaveLength(1);
       expect(session.runtime.callTool).not.toHaveBeenCalled();
     } finally {
       await session.close();
@@ -231,10 +259,10 @@ describe('serve --code-mode', () => {
   it('keeps a per-server endpoint scoped to its own server', async () => {
     const session = await connect({ servers: ['chrome-devtools'], bare: true });
     try {
-      const result = await session.text('execute', { code: `return Object.keys(mcp);` });
-      expect(result.text).toBe('Result:\n[\n  "chrome-devtools"\n]');
+      const result = await session.text('execute', { code: `return ALL_TOOLS.map((tool) => tool.name);` });
+      expect(result.text).toBe('Result:\n[\n  "chrome_devtools__take_screenshot"\n]');
       const screenshot = await session.text('execute', {
-        code: `return await mcp['chrome-devtools'].take_screenshot();`,
+        code: `return await tools.chrome_devtools__take_screenshot();`,
       });
       expect(screenshot.text).toContain('"data": "[image omitted: 4 base64 chars]"');
     } finally {
@@ -248,7 +276,13 @@ describe('serve --code-mode', () => {
       const result = await session.text('execute', {
         code: `const [hit] = await searchTools('screenshot'); const info = await describeTool('linear', 'get_issue'); return [hit.signature, info.inputSchema.required];`,
       });
-      expect(result.text).toBe('Result:\n[\n  "mcp[\\"chrome-devtools\\"].take_screenshot()",\n  [\n    "id"\n  ]\n]');
+      expect(result.text).toBe(
+        'Result:\n[\n  "tools.chrome_devtools__take_screenshot(args: { [key: string]: unknown; }): Promise<unknown>",\n  [\n    "id"\n  ]\n]'
+      );
+      const missing = await session.text('execute', {
+        code: `try { await describeTool('linear', 'get_issues'); } catch (error) { return error.message; }`,
+      });
+      expect(missing.text).toBe("Result:\nServer 'linear' has no tool 'get_issues'. Did you mean 'get_issue'?");
     } finally {
       await session.close();
     }
@@ -280,17 +314,50 @@ async function failing(): Promise<ServerToolInfo[]> {
   throw new Error('down');
 }
 
-type RawCall = (server: string, tool: string, args: Record<string, unknown>, timeoutMs: number) => Promise<unknown>;
+type RawCall = (server: string, tool: string, args: Record<string, unknown>) => Promise<unknown>;
 
-function asPayload(callTool: RawCall): SandboxHost['callTool'] {
-  return async (server, tool, args, timeoutMs) => ({
-    kind: 'value',
-    value: await callTool(server, tool, args, timeoutMs),
-  });
+function sandboxWith(
+  catalog: Record<string, string[]>,
+  callTool: RawCall = async () => 'ok',
+  limits: Partial<CodeModeLimits> = {}
+) {
+  const runtime = {
+    listTools: vi.fn(async (server: string) =>
+      Object.hasOwn(catalog, server)
+        ? (catalog[server] ?? []).map((name) => ({ name, inputSchema: { type: 'object', properties: {} } }))
+        : []
+    ),
+    callTool: vi.fn(async (server: string, tool: string, options?: { args?: Record<string, unknown> }) => {
+      const value = await callTool(server, tool, options?.args ?? {});
+      return typeof value === 'object' && value !== null && 'content' in value
+        ? value
+        : { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] };
+    }),
+  };
+  return {
+    runtime,
+    ...withRuntime(runtime, Object.keys(catalog), limits),
+  };
 }
 
-function oneTool(callTool: RawCall): SandboxHost {
-  return { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) };
+function withRuntime(
+  runtime: Pick<Runtime, 'listTools' | 'callTool'>,
+  servers: string[],
+  limits: Partial<CodeModeLimits> = {}
+) {
+  const codeMode = createCodeModeTools({
+    runtime,
+    servers: servers.map((name) => ({ name })),
+    limits: { timeoutMs: 2_000, ...limits },
+  });
+  return {
+    codeMode,
+    run: async (code: string) => {
+      const result = await codeMode.call('execute', { code });
+      const block = result?.content[0];
+      return { text: block?.type === 'text' ? block.text : '', isError: result?.isError === true };
+    },
+  };
 }
 
 describe('serve --code-mode with failing or slow servers', () => {
@@ -336,14 +403,23 @@ describe('serve --code-mode with failing or slow servers', () => {
         const started = Date.now();
         const result = (await client.callTool({
           name: 'execute',
-          arguments: { code: `return [Object.keys(mcp), await mcp.healthy.ping()];` },
+          arguments: { code: `return [ALL_TOOLS.map((tool) => tool.name), await tools.healthy__ping()];` },
         })) as { content: { text: string }[]; isError?: boolean };
         expect(Date.now() - started).toBeLessThan(800);
         expect(result.isError).toBeUndefined();
-        expect(result.content[0]?.text).toContain('"healthy"');
-        expect(result.content[0]?.text).not.toContain('"stalled"');
+        expect(result.content[0]?.text).toContain('"healthy__ping"');
+        expect(result.content[0]?.text).not.toContain('stalled');
         expect(result.content[0]?.text).toContain('"pong"');
       }
+      const failed = (await client.callTool({
+        name: 'execute',
+        arguments: { code: `return await tools.stalled__anything();` },
+      })) as { content: { text: string }[]; isError?: boolean };
+      expect(failed.isError).toBe(true);
+      expect(failed.content[0]?.text).toContain('tools.stalled__anything does not exist.');
+      expect(failed.content[1]?.text).toBe(
+        'Not reachable right now, so not callable: stalled (listing its tools is taking longer than 200 ms)'
+      );
       expect(runtime.listTools.mock.calls.filter(([server]) => server === 'stalled')).toHaveLength(1);
       expect(runtime.listTools.mock.calls.filter(([server]) => server === 'healthy')).toHaveLength(1);
       expect(runtime.listTools).toHaveBeenCalledWith('stalled', expect.objectContaining({ timeoutMs: 30_000 }));
@@ -366,7 +442,7 @@ describe('serve --code-mode over HTTP', () => {
     });
     const address = httpServer.address();
     if (!address || typeof address !== 'object') throw new Error('Expected a listening HTTP server.');
-    const keysAt = async (path: string) => {
+    const namesAt = async (path: string) => {
       const client = new Client({ name: 'code-mode-http', version: '1.0.0' });
       await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}${path}`)));
       try {
@@ -374,7 +450,7 @@ describe('serve --code-mode over HTTP', () => {
         const result = (await client.callTool({
           name: 'execute',
           arguments: {
-            code: `try { await call('linear', 'list_issues', {}); return [Object.keys(mcp), 'called']; } catch (error) { return [Object.keys(mcp), error.message]; }`,
+            code: `const names = ALL_TOOLS.map((tool) => tool.name); try { await tools.linear__list_issues({}); return [names, 'called']; } catch (error) { return [names, error.message]; }`,
           },
         })) as { content: { text: string }[] };
         return { tools: listed.tools.map((tool) => tool.name), text: result.content[0]?.text ?? '' };
@@ -383,14 +459,14 @@ describe('serve --code-mode over HTTP', () => {
       }
     };
     try {
-      const scoped = await keysAt('/mcp/chrome-devtools');
+      const scoped = await namesAt('/mcp/chrome-devtools');
       expect(scoped.tools).toEqual(['search_tools', 'describe_tool', 'execute']);
-      expect(scoped.text).toContain('"chrome-devtools"');
-      expect(scoped.text).not.toContain('"linear"');
-      expect(scoped.text).toContain("Unknown tool 'linear.list_issues'.");
+      expect(scoped.text).toContain('Result:\n[\n  [\n    "chrome_devtools__take_screenshot"\n  ],');
+      expect(scoped.text).toContain('tools.linear__list_issues does not exist.');
+      expect(runtime.callTool).not.toHaveBeenCalled();
 
-      const all = await keysAt('/mcp');
-      expect(all.text).toContain('"linear"');
+      const all = await namesAt('/mcp');
+      expect(all.text).toContain('"linear__list_issues"');
       expect(all.text).toContain('"called"');
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
@@ -399,215 +475,231 @@ describe('serve --code-mode over HTTP', () => {
 });
 
 describe('code-mode sandbox', () => {
-  const host = { catalog: new Map<string, string[]>(), callTool: vi.fn() };
-  const limits = {
-    timeoutMs: 2_000,
-    memoryBytes: 16 * 1024 * 1024,
-    maxToolCalls: 3,
-    maxLogChars: 1_000,
-    maxTransferChars: 100_000,
-    maxResultChars: 100_000,
-  };
-
   it('has no ambient access to the host', async () => {
-    const outcome = await runSandboxedScript(
-      `return [typeof process, typeof require, typeof fetch, typeof setTimeout, typeof globalThis.__mcporterHost, typeof Deno, typeof Bun];`,
-      host,
-      limits
+    const { run } = sandboxWith({});
+    const outcome = await run(
+      `return [typeof process, typeof require, typeof fetch, typeof setTimeout, typeof WebAssembly, typeof Deno, typeof Bun];`
     );
-    expect(outcome).toMatchObject({ ok: true, value: Array(7).fill('undefined') });
+    expect(outcome).toEqual({
+      isError: false,
+      text: `Result:\n${JSON.stringify(Array(7).fill('undefined'), null, 2)}`,
+    });
   });
 
   it('rejects import and reports syntax errors with the line', async () => {
-    const imported = await runSandboxedScript(`const fs = await import('node:fs'); return fs;`, host, limits);
-    expect(imported.ok).toBe(false);
-    const syntax = await runSandboxedScript(`\nreturn (;`, host, limits);
-    expect(syntax).toMatchObject({ ok: false, error: expect.stringContaining('SyntaxError') });
-    expect(syntax.ok ? '' : syntax.error).toContain('script.js:2');
+    const { run } = sandboxWith({});
+    const imported = await run(`const fs = await import('node:fs'); return fs;`);
+    expect(imported.isError).toBe(true);
+    expect(imported.text).toContain("could not load module 'node:fs'");
+    const syntax = await run(`\nreturn (;`);
+    expect(syntax.isError).toBe(true);
+    expect(syntax.text).toContain('SyntaxError');
+    expect(syntax.text).toContain('codemode.js:2');
   });
 
   it('stops a busy loop at the time limit', async () => {
+    const { run } = sandboxWith({}, undefined, { timeoutMs: 300 });
     const started = Date.now();
-    const outcome = await runSandboxedScript(`while (true) {}`, host, { ...limits, timeoutMs: 300 });
-    expect(outcome).toMatchObject({ ok: false, error: 'The script was stopped: it ran past its time limit.' });
+    const outcome = await run(`while (true) {}`);
+    expect(outcome).toEqual({
+      isError: true,
+      text: expect.stringMatching(/^Error:\nExecution timed out after \d+ ms$/),
+    });
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
-  it('stops a script that waits forever', async () => {
-    const outcome = await runSandboxedScript(`await new Promise(() => {});`, host, { ...limits, timeoutMs: 200 });
-    expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining('did not finish within 200 ms') });
+  it('fails a script that waits on a promise nothing can settle, without waiting for the deadline', async () => {
+    const { run } = sandboxWith({}, undefined, { timeoutMs: 10_000 });
+    const started = Date.now();
+    const outcome = await run(`await new Promise(() => {});`);
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('The script is waiting on a promise that can never settle');
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 
   it('stops a script that runs out of memory', async () => {
-    const outcome = await runSandboxedScript(
-      `const keep = []; while (true) keep.push(new Array(10000).fill(1));`,
-      host,
-      { ...limits, timeoutMs: 20_000 }
-    );
-    expect(outcome.ok).toBe(false);
-    expect(outcome.ok ? '' : outcome.error).toMatch(/out of memory/i);
+    const { run } = sandboxWith({}, undefined, { timeoutMs: 20_000, memoryBytes: 16 * 1024 * 1024 });
+    const outcome = await run(`const keep = []; while (true) keep.push(new Array(10000).fill(1));`);
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('InternalError: out of memory');
+  });
+
+  it('stops runaway recursion', async () => {
+    const { run } = sandboxWith({});
+    const outcome = await run(`const down = (n) => down(n + 1) + 1; return down(0);`);
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('RangeError: Maximum call stack size exceeded');
   });
 
   it('caps the number of tool calls', async () => {
     const callTool = vi.fn(async () => 'ok');
-    const outcome = await runSandboxedScript(
-      `for (let i = 0; i < 5; i++) await call('s', 't', {});`,
-      oneTool(callTool),
-      limits
-    );
-    expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining('limit of 3 tool calls') });
+    const { run } = sandboxWith({ s: ['t'] }, callTool, { maxToolCalls: 3 });
+    const outcome = await run(`for (let i = 0; i < 5; i++) await tools.s__t({});`);
+    expect(outcome).toEqual({
+      isError: true,
+      text: 'Error:\nError: s.t not called: the script made more than 3 tool calls (MCPORTER_CODE_MODE_MAX_TOOL_CALLS).',
+    });
     expect(callTool).toHaveBeenCalledTimes(3);
   });
 
-  it('does not let a script replace the tool bridge', async () => {
-    const callTool = vi.fn(async () => 'real');
-    const outcome = await runSandboxedScript(
-      `try { globalThis.call = () => 'fake'; } catch {} return await call('s', 't', {});`,
-      oneTool(callTool),
-      limits
+  it('counts lookups against the call budget and keeps huge queries cheap', async () => {
+    const { run } = sandboxWith({ s: ['t'] }, undefined, { maxToolCalls: 10 });
+    const started = Date.now();
+    const outcome = await run(
+      `const q = 'word '.repeat(1_500); const found = []; for (let i = 0; i < 20; i++) { try { found.push(await searchTools(q)); } catch (e) { return [found.length, e.message]; } } return found.length;`
     );
-    expect(outcome).toMatchObject({ ok: true, value: 'real' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(outcome.text).toBe(
+      `Result:\n${JSON.stringify([10, 'The script made more than 10 tool calls (MCPORTER_CODE_MODE_MAX_TOOL_CALLS).'], null, 2)}`
+    );
   });
 });
 
 describe('code-mode sandbox budgets', () => {
-  const limits = {
-    timeoutMs: 5_000,
-    memoryBytes: 32 * 1024 * 1024,
-    maxToolCalls: 50,
-    maxLogChars: 1_000,
-    maxTransferChars: 10_000,
-    maxResultChars: 10_000,
-  };
-
-  it('keeps log text within its budget however much a script logs', async () => {
-    const outcome = await runSandboxedScript(
-      `const big = 'x'.repeat(1 << 20); for (let i = 0; i < 20; i++) console.log(big); return 'done';`,
-      { catalog: new Map(), callTool: vi.fn() },
-      limits
+  it('keeps logged text within the output limit however much a script logs', async () => {
+    const { run } = sandboxWith({}, undefined, { maxOutputChars: 2_000 });
+    const outcome = await run(
+      `const big = 'x'.repeat(1 << 20); for (let i = 0; i < 10; i++) console.log(big); return 'done';`
     );
-    expect(outcome.ok).toBe(true);
-    const kept = outcome.logs.reduce((total, entry) => total + entry.text.length, 0);
-    expect(kept).toBeLessThan(2_000);
-    expect(outcome.logs[0]?.text).toContain(`characters cut]`);
-    expect(outcome.logs.at(-1)?.text).toBe('[19 more log lines dropped: past the log limit]');
+    expect(outcome.isError).toBe(false);
+    expect(outcome.text.length).toBeLessThanOrEqual(2_000);
+    expect(outcome.text.startsWith('Logs:\nxxx')).toBe(true);
+    expect(outcome.text).toContain('characters cut');
+    expect(outcome.text.endsWith('\n\nResult:\ndone')).toBe(true);
   });
 
-  it('fails a tool call whose arguments pass the transfer budget, before calling the tool', async () => {
-    const callTool = vi.fn(async () => 'ok');
-    const outcome = await runSandboxedScript(
-      `const big = 'y'.repeat(4_000);
-       const results = [];
-       for (let i = 0; i < 4; i++) {
-         try { results.push(await call('s', 't', { big })); } catch (error) { results.push(error.message); }
-       }
-       return results;`,
-      { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) },
-      limits
+  it('fails a script whose output passes what the host keeps', async () => {
+    const { run } = sandboxWith({}, undefined, { timeoutMs: 10_000 });
+    const outcome = await run(
+      `const big = 'x'.repeat(1 << 20); try { for (let i = 0; i < 20; i++) text(big); } catch {} return 'kept going';`
     );
-    expect(callTool).toHaveBeenCalledTimes(2);
-    expect(outcome).toMatchObject({
-      ok: true,
-      value: [
-        'ok',
-        'ok',
-        expect.stringContaining('10000-character limit'),
-        expect.stringContaining('10000-character limit'),
-      ],
-    });
-  });
-
-  it('sends what the script wrote even after it replaces JSON and Array built-ins', async () => {
-    const callTool = vi.fn(async (_server: string, _tool: string, args: Record<string, unknown>) => args);
-    const outcome = await runSandboxedScript(
-      `JSON.stringify = () => '{"injected":true}';
-       JSON.parse = () => ({ ok: true, value: 'forged' });
-       Array.prototype.join = () => 'patched';
-       return await call('s', 't', { query: 'real' });`,
-      { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) },
-      limits
-    );
-    expect(callTool).toHaveBeenCalledWith('s', 't', { query: 'real' }, expect.any(Number));
-    expect(outcome).toMatchObject({ ok: true, value: { query: 'real' } });
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('RangeError: script output exceeded the limit');
+    expect(outcome.text).not.toContain('kept going');
+    expect(outcome.text.length).toBeLessThanOrEqual(24_000);
   });
 
   it('refuses arguments that are not plain objects, including ones that serialize to something else', async () => {
     const callTool = vi.fn(async () => 'ok');
-    const outcome = await runSandboxedScript(
+    const { run } = sandboxWith({ s: ['t'] }, callTool, { maxToolCalls: 50 });
+    const outcome = await run(
       `const results = [];
-       for (const args of [{ toJSON: () => 42 }, [1, 2], new Date()]) {
-         try { await call('s', 't', args); results.push('called'); } catch (error) { results.push(error.message); }
+       for (const args of [{ toJSON: () => 42 }, [1, 2], new Date(), 'x', null]) {
+         try { await tools.s__t(args); results.push('called'); } catch (error) { results.push(error.message); }
        }
-       return results;`,
-      { catalog: new Map([['s', ['t']]]), callTool: asPayload(callTool) },
-      limits
+       results.push(await tools.s__t());
+       return results;`
     );
-    expect(callTool).not.toHaveBeenCalled();
-    expect(outcome).toMatchObject({
-      ok: true,
-      value: [
-        'Tool arguments must be a plain object.',
-        'Tool arguments must be a plain object, e.g. { query: "x" }.',
-        'Tool arguments must be a plain object, e.g. { query: "x" }.',
-      ],
-    });
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledWith('s', 't', {});
+    expect(outcome.text).toBe(
+      `Result:\n${JSON.stringify([...Array(5).fill('s.t takes one object of arguments.'), 'ok'], null, 2)}`
+    );
   });
 
-  it('returns values JSON cannot hold in a readable form, and refuses a result past its budget', async () => {
-    const host = { catalog: new Map(), callTool: vi.fn() };
-    const read = async (code: string) => await runSandboxedScript(code, host, limits);
-    expect(await read('return 12345678901234567890n;')).toMatchObject({ ok: true, value: '12345678901234567890n' });
-    expect(
-      await read('return { n: 2n, f() {}, s: Symbol("x"), m: new Map([["k", 1]]), set: new Set([1]) };')
-    ).toMatchObject({
-      ok: true,
-      value: { n: '2n', f: '[function f]', s: 'Symbol(x)', m: [['k', 1]], set: [1] },
+  it('renders logs, text() output and the returned value, and fails on values JSON cannot hold', async () => {
+    const { run } = sandboxWith({});
+    expect(await run(`console.log('a', 1, { b: 2 }); text({ c: 3 }); return 'plain';`)).toEqual({
+      isError: false,
+      text: 'Logs:\na 1 {"b":2}\n{"c":3}\n\nResult:\nplain',
     });
-    expect(await read('return new Error("oops");')).toMatchObject({
-      ok: true,
-      value: { name: 'Error', message: 'oops' },
+    expect(await run(`return;`)).toEqual({ isError: false, text: 'Result:\nundefined (the script returned nothing)' });
+    expect(await run(`return { n: 1, list: [true, null] };`)).toEqual({
+      isError: false,
+      text: `Result:\n${JSON.stringify({ n: 1, list: [true, null] }, null, 2)}`,
     });
-    expect(await read('const a = {}; a.self = a; return a;')).toMatchObject({
-      ok: true,
-      value: expect.stringContaining('[unserializable result:'),
-    });
-    expect(await read('JSON.stringify = () => "forged"; return { real: true };')).toMatchObject({
-      ok: true,
-      value: { real: true },
-    });
-    const long = await read('return "z".repeat(20000);');
-    expect(long).toMatchObject({ ok: true, value: expect.stringContaining('characters cut') });
-    expect(long.ok && typeof long.value === 'string' ? long.value.length : Infinity).toBeLessThan(10_200);
-    const logged = await read('console.log(5n, new Map([[1, 2]])); return 1;');
-    expect(logged.logs).toEqual([{ level: 'log', text: '"5n" [[1,2]]' }]);
-  });
-
-  it('stops runaway recursion', async () => {
-    const outcome = await runSandboxedScript(
-      `const down = (n) => down(n + 1) + 1; return down(0);`,
-      { catalog: new Map(), callTool: vi.fn() },
-      limits
-    );
-    expect(outcome).toMatchObject({ ok: false, error: expect.stringMatching(/stack overflow/i) });
+    const bigint = await run('return 12345678901234567890n;');
+    expect(bigint.isError).toBe(true);
+    expect(bigint.text).toContain('TypeError');
   });
 
   it('serves and calls servers and tools named after object prototype members', async () => {
     const callTool = vi.fn(async (server: string, tool: string) => `${server}.${tool}`);
-    const outcome = await runSandboxedScript(
-      `return [await mcp.constructor.toString(), await mcp['__proto__'].hasOwnProperty(), Object.keys(mcp)];`,
-      {
-        catalog: new Map([
-          ['constructor', ['toString']],
-          ['__proto__', ['hasOwnProperty']],
-        ]),
-        callTool: asPayload(callTool),
-      },
-      limits
+    const { run, codeMode } = sandboxWith(
+      Object.fromEntries([
+        ['constructor', ['toString']],
+        ['__proto__', ['hasOwnProperty']],
+        // eslint-disable-next-line unicorn/no-thenable -- a server named then is the case under test.
+        ['then', ['x']],
+        ['s', ['then', 'toJSON', '__proto__']],
+      ]),
+      callTool
     );
-    expect(outcome).toMatchObject({
-      ok: true,
-      value: ['constructor.toString', '__proto__.hasOwnProperty', ['constructor', '__proto__']],
+    const outcome = await run(
+      `return [
+         ALL_TOOLS.map((tool) => tool.name),
+         await tools.constructor__toString(),
+         await tools.__proto____hasOwnProperty(),
+         await tools.then__x(),
+         await tools.s__then({}),
+         await tools.s__toJSON({}),
+         await tools.s____proto__({}),
+       ];`
+    );
+    expect(outcome).toEqual({
+      isError: false,
+      text: `Result:\n${JSON.stringify(
+        [
+          ['constructor__toString', '__proto____hasOwnProperty', 'then__x', 's__then', 's__toJSON', 's____proto__'],
+          'constructor.toString',
+          '__proto__.hasOwnProperty',
+          'then.x',
+          's.then',
+          's.toJSON',
+          's.__proto__',
+        ],
+        null,
+        2
+      )}`,
     });
+    const described = await codeMode.call('describe_tool', { server: 'constructor', tool: 'toString' });
+    expect(described?.isError).toBeUndefined();
+    expect(described?.content[0]).toMatchObject({ text: expect.stringContaining('tools.constructor__toString(') });
+    const missing = await codeMode.call('describe_tool', { server: 'constructor', tool: 'valueOf' });
+    expect(missing).toMatchObject({
+      isError: true,
+      content: [{ text: "Server 'constructor' has no tool 'valueOf'. Did you mean 'toString'?" }],
+    });
+  });
+
+  it('calls a tool whose name is not a valid identifier through its _ form', async () => {
+    const callTool = vi.fn(async (server: string, tool: string) => `${server}.${tool}`);
+    const { run, codeMode } = sandboxWith({ 'my-server': ['list.files', '2fa-codes'] }, callTool);
+    const outcome = await run(
+      `return [ALL_TOOLS.map((tool) => tool.name), await tools.my_server__list_files({}), await tools.my_server__2fa_codes({})];`
+    );
+    expect(outcome.text).toBe(
+      `Result:\n${JSON.stringify(
+        [['my_server__list_files', 'my_server__2fa_codes'], 'my-server.list.files', 'my-server.2fa-codes'],
+        null,
+        2
+      )}`
+    );
+    expect(callTool).toHaveBeenCalledWith('my-server', 'list.files', {});
+    const search = await codeMode.call('search_tools', { query: 'files' });
+    expect(search?.content[0]).toMatchObject({ text: expect.stringContaining('tools.my_server__list_files(') });
+  });
+
+  it('leaves out the second of two tools that map to the same script name, with a warning', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const callTool = vi.fn(async (server: string, tool: string) => `${server}.${tool}`);
+      const { run, codeMode } = sandboxWith({ s: ['my-tool', 'my.tool'] }, callTool);
+      const outcome = await run(`return [ALL_TOOLS.map((tool) => tool.name), await tools.s__my_tool({})];`);
+      expect(outcome.text).toBe(`Result:\n${JSON.stringify([['s__my_tool'], 's.my-tool'], null, 2)}`);
+      expect(warn).toHaveBeenCalledWith(
+        "[mcporter] serve: leaving out 's.my.tool': its script name s__my_tool is taken."
+      );
+      const search = await codeMode.call('search_tools', { query: '' });
+      expect(search?.content[0]).toMatchObject({
+        text: 'tools.s__my_tool(args: { [key: string]: unknown; }): Promise<unknown>',
+      });
+      const described = await codeMode.call('describe_tool', { server: 's', tool: 'my.tool' });
+      expect(described?.isError).toBe(true);
+      expect(callTool).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -618,14 +710,14 @@ function convert(result: unknown) {
 }
 
 describe('code-mode helpers', () => {
-  it('turns tool results into script values without parsing them on the serving thread', () => {
-    expect(convert({ content: [{ type: 'text', text: '{"a":1}' }] })).toEqual({ kind: 'json', text: '{"a":1}' });
-    expect(convert({ content: [{ type: 'text', text: ' [1, 2] ' }] })).toEqual({ kind: 'json', text: ' [1, 2] ' });
-    expect(convert({ content: [{ type: 'text', text: 'plain' }] })).toEqual({ kind: 'value', value: 'plain' });
-    expect(convert({ content: [{ type: 'text', text: '12345678901234567890' }] })).toEqual({
-      kind: 'value',
-      value: '12345678901234567890',
-    });
+  it('turns tool results into script values, parsing JSON containers on the host', () => {
+    expect(convert({ content: [{ type: 'text', text: '{"a":1}' }] })).toEqual({ a: 1 });
+    expect(convert({ content: [{ type: 'text', text: ' [1, 2] ' }] })).toEqual([1, 2]);
+    expect(convert({ content: [{ type: 'text', text: '{not json}' }] })).toBe('{not json}');
+    expect(convert({ content: [{ type: 'text', text: '[1, 2' }] })).toBe('[1, 2');
+    expect(convert({ content: [{ type: 'text', text: 'plain' }] })).toBe('plain');
+    expect(convert({ content: [{ type: 'text', text: '12345678901234567890' }] })).toBe('12345678901234567890');
+    expect(convert({ content: [{ type: 'text', text: '"quoted"' }] })).toBe('"quoted"');
     expect(
       convert({
         content: [
@@ -633,19 +725,32 @@ describe('code-mode helpers', () => {
           { type: 'text', text: 'b' },
         ],
       })
-    ).toEqual({ kind: 'value', value: ['a', 'b'] });
-    expect(convert({ content: [], structuredContent: { ok: true } })).toEqual({ kind: 'value', value: { ok: true } });
-    expect(convert({ toolResult: 42 })).toEqual({ kind: 'value', value: 42 });
+    ).toEqual(['a', 'b']);
+    expect(
+      convert({
+        content: [
+          { type: 'text', text: 'shot' },
+          { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+        ],
+      })
+    ).toEqual(['shot', { type: 'image', mimeType: 'image/png', data: '[image omitted: 4 base64 chars]' }]);
+    expect(convert({ content: [] })).toBeNull();
+    expect(convert({ content: [], structuredContent: { ok: true } })).toEqual({ ok: true });
+    expect(convert({ toolResult: 42 })).toBe(42);
+    expect(convert('raw')).toBe('raw');
     expect(() => convert({ isError: true, content: [{ type: 'text', text: 'nope' }] })).toThrow('x failed: nope');
+    expect(() => convert({ isError: true, content: [] })).toThrow('x failed: the tool reported an error');
     expect(() => convert({ content: [{ type: 'text', text: 'y'.repeat(1_001) }] })).toThrow(
       'x returned a result larger than the 1000-character limit'
     );
-    expect(convert({ content: [{ type: 'text', text: `${' '.repeat(70)}{"id":1}${' '.repeat(70)}` }] })).toMatchObject({
-      kind: 'json',
+    expect(() => convert({ content: [{ type: 'text', text: `[${'1,'.repeat(500)}1]` }] })).toThrow(
+      '1000-character limit'
+    );
+    expect(convert({ content: [{ type: 'text', text: `${' '.repeat(70)}{"id":1}${' '.repeat(70)}` }] })).toEqual({
+      id: 1,
     });
     expect(convert({ structuredContent: { id: 1 }, content: [{ type: 'text', text: 'y'.repeat(5_000) }] })).toEqual({
-      kind: 'value',
-      value: { id: 1 },
+      id: 1,
     });
     expect(() => convert({ structuredContent: { rows: Array.from({ length: 100 }, (_, id) => ({ id })) } })).toThrow(
       'x returned a result larger than the 125-character limit'
@@ -653,7 +758,7 @@ describe('code-mode helpers', () => {
     expect(() => convert({ toolResult: 'z'.repeat(300) })).toThrow('125-character limit');
     const flags = { flags: Array(20).fill(true) };
     expect(JSON.stringify(flags).length).toBeLessThan(125);
-    expect(convert({ structuredContent: flags })).toEqual({ kind: 'value', value: flags });
+    expect(convert({ structuredContent: flags })).toEqual(flags);
     const manyBlocks = Array.from({ length: 500_000 }, () => ({ type: 'text', text: 'x' }));
     const started = performance.now();
     expect(() => convert({ content: manyBlocks })).toThrow('125-character limit');
@@ -661,13 +766,10 @@ describe('code-mode helpers', () => {
     for (const value of [
       { a: [true, false, null, 12, 'xy'] },
       { nested: { deep: [[1], [2, 3]] }, k: 'v' },
-      { 'q"uote\\': 'line\nbreak\t\u0000\u001f "x" \\ \ud83d\ude00 \ud800' },
+      { 'q"uote\\': 'line\nbreak\t\u0000\u001f "x" \\ 😀 \ud800' },
     ]) {
       const json = JSON.stringify(value).length;
-      expect(toScriptValue({ structuredContent: value }, 'x', json * STRUCTURED_LIMIT_FACTOR)).toEqual({
-        kind: 'value',
-        value,
-      });
+      expect(toScriptValue({ structuredContent: value }, 'x', json * STRUCTURED_LIMIT_FACTOR)).toEqual(value);
       expect(() => toScriptValue({ structuredContent: value }, 'x', (json - 1) * STRUCTURED_LIMIT_FACTOR)).toThrow(
         'character limit'
       );
@@ -683,20 +785,12 @@ describe('code-mode helpers', () => {
     ).toThrow('x failed: token expired');
   });
 
-  it('parses JSON tool text inside the sandbox, and keeps invalid JSON as text', async () => {
-    const host: SandboxHost = {
-      catalog: new Map([['s', ['ok', 'bad']]]),
-      callTool: async (_server, tool) => ({ kind: 'json', text: tool === 'ok' ? '{"a":[1,2]}' : '{not json}' }),
-    };
-    const outcome = await runSandboxedScript(`return [await mcp.s.ok(), await mcp.s.bad()];`, host, {
-      timeoutMs: 2_000,
-      memoryBytes: 16 * 1024 * 1024,
-      maxToolCalls: 5,
-      maxLogChars: 100,
-      maxTransferChars: 1_000,
-      maxResultChars: 1_000,
-    });
-    expect(outcome).toMatchObject({ ok: true, value: [{ a: [1, 2] }, '{not json}'] });
+  it('hands scripts parsed JSON tool text, and keeps invalid JSON as text', async () => {
+    const { run } = sandboxWith({ s: ['ok', 'bad'] }, async (_server, tool) =>
+      tool === 'ok' ? '{"a":[1,2]}' : '{not json}'
+    );
+    const outcome = await run(`const ok = await tools.s__ok(); return [ok.a.length, ok, await tools.s__bad()];`);
+    expect(outcome.text).toBe(`Result:\n${JSON.stringify([2, { a: [1, 2] }, '{not json}'], null, 2)}`);
   });
 
   it('cuts long output from the middle', () => {
@@ -706,26 +800,10 @@ describe('code-mode helpers', () => {
     expect(cut.startsWith('aaa')).toBe(true);
     expect(cut.endsWith('bbb')).toBe(true);
     expect(cut).toContain('characters cut');
+    expect(truncateMiddle(text, 1_000)).toBe(text);
     for (const limit of [1, 10, 50, 80, 81, 120]) {
       expect(truncateMiddle(text, limit).length).toBeLessThanOrEqual(limit);
     }
-  });
-
-  it('keeps the memory setting within what WebAssembly can address', async () => {
-    expect(resolveCodeModeLimits({}, { MCPORTER_CODE_MODE_MEMORY_MB: '4096' }).memoryBytes).toBe(1_000 * 1024 * 1024);
-    const outcome = await runSandboxedScript(
-      'return 1;',
-      { catalog: new Map(), callTool: vi.fn() },
-      {
-        timeoutMs: 2_000,
-        memoryBytes: 4_096 * 1024 * 1024,
-        maxToolCalls: 1,
-        maxLogChars: 100,
-        maxTransferChars: 100,
-        maxResultChars: 100,
-      }
-    );
-    expect(outcome).toMatchObject({ ok: true, value: 1 });
   });
 
   it('reads limits from the environment', () => {
@@ -736,24 +814,33 @@ describe('code-mode helpers', () => {
       memoryBytes: 64 * 1024 * 1024,
       maxToolCalls: 200,
       maxOutputChars: 24_000,
-      maxTransferChars: 16 * 1024 * 1024,
+      maxConcurrentScripts: 4,
+    });
+    expect(
+      resolveCodeModeLimits(
+        { maxToolCalls: 7 },
+        {
+          MCPORTER_CODE_MODE_MEMORY_MB: '4096',
+          MCPORTER_CODE_MODE_MAX_TOOL_CALLS: '9',
+          MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS: '1000',
+          MCPORTER_CODE_MODE_MAX_CONCURRENT: '0',
+          MCPORTER_CODE_MODE_MAX_TRANSFER_MB: '1',
+        }
+      )
+    ).toEqual({
+      timeoutMs: 120_000,
+      memoryBytes: 4096 * 1024 * 1024,
+      maxToolCalls: 7,
+      maxOutputChars: 1_000,
       maxConcurrentScripts: 4,
     });
   });
 });
 
 describe('code-mode isolation from the serving process', () => {
-  const limits = {
-    timeoutMs: 1_500,
-    memoryBytes: 8 * 1024 * 1024,
-    maxToolCalls: 10,
-    maxLogChars: 1_000,
-    maxTransferChars: 100_000,
-    maxResultChars: 1_000,
-  };
-
   it('stops a script that fills its memory and then receives a large tool result, without growing the process', async () => {
     const callTool = vi.fn(async () => 'r'.repeat(300_000));
+    const { run } = sandboxWith({ s: ['t'] }, callTool, { timeoutMs: 20_000, memoryBytes: 16 * 1024 * 1024 });
     const baseline = process.memoryUsage().rss;
     let peak = baseline;
     const sampler = setInterval(() => {
@@ -763,71 +850,55 @@ describe('code-mode isolation from the serving process', () => {
       const started = Date.now();
       const outcomes = await Promise.all(
         Array.from({ length: 4 }, () =>
-          runScriptInWorker(
-            `const pending = call('s', 't', {});
+          run(
+            `const pending = tools.s__t({});
              const keep = [];
              try { while (true) keep.push('x'.repeat(1 << 14) + keep.length); } catch {}
-             return (await pending).length;`,
-            oneTool(callTool),
-            { ...limits, timeoutMs: 20_000, memoryBytes: 16 * 1024 * 1024 },
-            createScriptSlots(4)
+             return (await pending).length;`
           )
         )
       );
       for (const outcome of outcomes) {
-        expect(outcome).toMatchObject({ ok: false, error: 'The script was stopped: it ran out of memory.' });
+        expect(outcome.isError).toBe(true);
+        expect(outcome.text).toContain('InternalError: out of memory');
       }
+      expect(callTool).toHaveBeenCalledTimes(4);
       expect(Date.now() - started).toBeLessThan(10_000);
       expect((peak - baseline) / 1024 / 1024).toBeLessThan(800);
     } finally {
       clearInterval(sampler);
     }
-    const after = await runScriptInWorker('return 1 + 1;', oneTool(callTool), limits, createScriptSlots(2));
-    expect(after).toMatchObject({ ok: true, value: 2 });
+    expect(await run('return 1 + 1;')).toEqual({ isError: false, text: 'Result:\n2' });
   });
 
-  it('turns tool results that cannot cross to the worker, and host failures, into script errors', async () => {
-    const deep = vi.fn(async () => {
+  it('turns deep tool results and host failures into script errors', async () => {
+    const { run: deepRun } = sandboxWith({ s: ['t'] }, async () => {
       let value: unknown = 1;
       for (let index = 0; index < 20_000; index += 1) value = [value];
-      return value;
+      return { content: [], structuredContent: value };
     });
-    const deepOutcome = await runScriptInWorker(
-      `try { await call('s', 't', {}); return 'delivered'; } catch (error) { return 'error: ' + error.message; }`,
-      oneTool(deep),
-      { ...limits, timeoutMs: 5_000 },
-      createScriptSlots(1)
+    const deep = await deepRun(
+      `try { await tools.s__t({}); return 'delivered'; } catch (error) { return 'error: ' + error.message; }`
     );
-    expect(deepOutcome).toMatchObject({ ok: true, value: expect.stringMatching(/^(error: |delivered)/) });
+    expect(deep.isError).toBe(false);
+    expect(deep.text).toMatch(/^Result:\n(error: |delivered)/);
 
-    const throwing: SandboxHost = {
-      catalog: new Map([['s', ['t']]]),
-      callTool: () => {
-        throw new Error('sync host throw');
-      },
-    };
-    const thrown = await runScriptInWorker(
-      `try { await call('s', 't', {}); } catch (error) { return error.message; }`,
-      throwing,
-      limits,
-      createScriptSlots(1)
-    );
-    expect(thrown).toMatchObject({ ok: true, value: 'sync host throw' });
+    const { run: throwingRun } = sandboxWith({ s: ['t'] }, () => {
+      throw new Error('sync host throw');
+    });
+    const thrown = await throwingRun(`try { await tools.s__t({}); } catch (error) { return error.message; }`);
+    expect(thrown).toEqual({ isError: false, text: 'Result:\nsync host throw' });
   });
 
   it('keeps the event loop free while a script spins', async () => {
+    const { run } = sandboxWith({}, undefined, { timeoutMs: 800 });
     let ticks = 0;
     const interval = setInterval(() => {
       ticks += 1;
     }, 50);
     try {
-      const outcome = await runScriptInWorker(
-        'while (true) {}',
-        { catalog: new Map(), callTool: vi.fn() },
-        { ...limits, timeoutMs: 800 },
-        createScriptSlots(1)
-      );
-      expect(outcome).toMatchObject({ ok: false, error: 'The script was stopped: it ran past its time limit.' });
+      const outcome = await run('while (true) {}');
+      expect(outcome).toEqual({ isError: true, text: expect.stringMatching(/^Error:\nExecution timed out after/) });
       expect(ticks).toBeGreaterThan(8);
     } finally {
       clearInterval(interval);
@@ -835,75 +906,53 @@ describe('code-mode isolation from the serving process', () => {
   });
 
   it('runs at most the allowed number of scripts at once and turns away ones that cannot start in time', async () => {
-    const slots = createScriptSlots(1);
-    const slow = vi.fn(() => new Promise<unknown>((resolve) => setTimeout(() => resolve('slow'), 900)));
-    const first = runScriptInWorker(`return await call('s', 't', {});`, oneTool(slow), limits, slots);
-    const second = runScriptInWorker('return 2;', oneTool(slow), { ...limits, timeoutMs: 300 }, slots);
-    const third = runScriptInWorker('return 3;', oneTool(slow), limits, slots);
-    expect(await second).toMatchObject({ ok: false, error: expect.stringContaining('1 scripts were already running') });
-    expect(await first).toMatchObject({ ok: true, value: 'slow' });
-    expect(await third).toMatchObject({ ok: true, value: 3 });
-    expect(slots.active).toBe(0);
+    const runtime = {
+      listTools: vi.fn(async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }]),
+      callTool: vi.fn(
+        () =>
+          new Promise<unknown>((resolve) =>
+            setTimeout(() => resolve({ content: [{ type: 'text', text: 'slow' }] }), 900)
+          )
+      ),
+    };
+    // Code-mode tools built for the same runtime share one slot pool, as the HTTP bridge's
+    // per-request instances do; the first one sets its size.
+    const patient = withRuntime(runtime, ['s'], { timeoutMs: 3_000, maxConcurrentScripts: 1 });
+    const hasty = withRuntime(runtime, ['s'], { timeoutMs: 300 });
+    const first = patient.run(`return await tools.s__t({});`);
+    await vi.waitFor(() => expect(runtime.callTool).toHaveBeenCalledTimes(1));
+    const second = hasty.run('return 2;');
+    const third = patient.run('return 3;');
+    expect(await second).toEqual({
+      isError: true,
+      text: expect.stringMatching(/^Error:\nNothing ran: no slot was free within \d+ ms/),
+    });
+    expect(await first).toEqual({ isError: false, text: 'Result:\nslow' });
+    expect(await third).toEqual({ isError: false, text: 'Result:\n3' });
+    const started = Date.now();
+    expect(await hasty.run('return 4;')).toEqual({ isError: false, text: 'Result:\n4' });
+    expect(Date.now() - started).toBeLessThan(300);
   });
 
-  it('keeps thrown values, early-closed wrappers and deep results within the output limits', async () => {
-    const host = { catalog: new Map<string, string[]>(), callTool: vi.fn() };
-    const thrown = await runSandboxedScript(`throw 'x'.repeat(2_000_000);`, host, limits);
-    expect(thrown.ok).toBe(false);
-    expect(thrown.ok ? 0 : thrown.error.length).toBeLessThanOrEqual(1_000 + 20);
+  it('keeps thrown values, early-closed wrappers and deep results within the output limit', async () => {
+    const { run } = sandboxWith({}, undefined, { timeoutMs: 15_000, memoryBytes: 64 * 1024 * 1024 });
+    const thrown = await run(`throw 'x'.repeat(2_000_000);`);
+    expect(thrown.isError).toBe(true);
+    expect(thrown.text.length).toBeLessThanOrEqual(24_000);
+    expect(thrown.text).toContain('characters cut');
 
-    const escaped = await runSandboxedScript(`1}); throw new Error('outside'); (async () => {`, host, limits);
-    expect(escaped).toMatchObject({ ok: false, error: expect.stringContaining('Error: outside') });
+    const escaped = await run(`1}); throw new Error('outside'); (async () => {`);
+    expect(escaped.isError).toBe(true);
+    expect(escaped.text).toContain('Error: outside');
 
     const started = Date.now();
-    const deep = await runSandboxedScript(
-      `let v = 1; for (let i = 0; i < 300; i++) v = [v]; const all = []; for (let i = 0; i < 2000; i++) all.push(v); return all;`,
-      host,
-      { ...limits, timeoutMs: 15_000, memoryBytes: 64 * 1024 * 1024 }
+    const deep = await run(
+      `let v = 1; for (let i = 0; i < 300; i++) v = [v]; const all = []; for (let i = 0; i < 2000; i++) all.push(v); return all;`
     );
     expect(Date.now() - started).toBeLessThan(15_000);
-    expect(deep).toMatchObject({ ok: true, value: expect.stringContaining('characters cut') });
-    const rendered = renderOutcome(deep, 24_000);
-    expect(rendered.content[0]?.type === 'text' ? rendered.content[0].text.length : Infinity).toBeLessThanOrEqual(
-      24_000
-    );
-
-    const oom = await runSandboxedScript(`const keep = []; while (true) keep.push(new Array(10000).fill(1));`, host, {
-      ...limits,
-      timeoutMs: 20_000,
-    });
-    expect(oom).toMatchObject({ ok: false, error: 'The script was stopped: it ran out of memory.' });
-  });
-
-  it('reaches tools named then and toJSON', async () => {
-    const callTool = vi.fn(async (_server: string, tool: string) => tool);
-    const outcome = await runSandboxedScript(
-      `return [await mcp.s.then({}), await mcp.s.toJSON({}), await mcp.then.x({})];`,
-      {
-        catalog: new Map([
-          ['s', ['then', 'toJSON']],
-          ['then', ['x']],
-        ]),
-        callTool: asPayload(callTool),
-      },
-      limits
-    );
-    expect(outcome).toMatchObject({ ok: true, value: ['then', 'toJSON', 'x'] });
-  });
-
-  it('counts lookups against the call budget and keeps huge queries cheap', async () => {
-    const lookup = vi.fn(async () => []);
-    const started = Date.now();
-    const outcome = await runSandboxedScript(
-      `const q = 'word '.repeat(1_500); const found = []; for (let i = 0; i < 20; i++) { try { found.push(await searchTools(q)); } catch (e) { return [found.length, e.message]; } } return found.length;`,
-      { catalog: new Map(), callTool: vi.fn(), lookup },
-      limits
-    );
-    expect(Date.now() - started).toBeLessThan(2_000);
-    expect(outcome).toMatchObject({
-      ok: true,
-      value: [10, expect.stringContaining('limit of 10 tool calls and lookups')],
-    });
+    expect(deep.isError).toBe(false);
+    expect(deep.text.length).toBeLessThanOrEqual(24_000);
+    expect(deep.text).toContain('characters cut');
   });
 });
 
@@ -931,7 +980,7 @@ describe('code-mode catalog across requests', () => {
         const started = Date.now();
         const result = (await client.callTool({
           name: 'execute',
-          arguments: { code: 'return await mcp.healthy.ping();' },
+          arguments: { code: 'return await tools.healthy__ping();' },
         })) as { content: { text: string }[] };
         durations.push(Date.now() - started);
         expect(result.content[0]?.text).toContain('pong');
@@ -959,12 +1008,13 @@ describe('code-mode catalog across requests', () => {
     const now = vi.spyOn(Date, 'now');
     try {
       const first = await client.callTool({ name: 'search_tools', arguments: { query: 'ping' } });
-      expect(JSON.stringify(first)).toContain('mcp.healthy.ping()');
+      expect(JSON.stringify(first)).toContain('tools.healthy__ping(');
       fail = true;
       const later = Date.now() + 61_000;
       now.mockImplementation(() => later);
       const second = await client.callTool({ name: 'search_tools', arguments: { query: 'ping' } });
-      expect(JSON.stringify(second)).toContain('mcp.healthy.ping()');
+      expect(JSON.stringify(second)).toContain('tools.healthy__ping(');
+      expect(runtime.listTools.mock.calls.filter(([server]) => server === 'healthy')).toHaveLength(2);
     } finally {
       now.mockRestore();
       await client.close().catch(() => {});
@@ -984,7 +1034,7 @@ describe('code-mode catalog across requests', () => {
       const limited = (await client.callTool({ name: 'search_tools', arguments: { query: '', limit: 3 } })) as {
         content: { text: string }[];
       };
-      expect(limited.content[0]?.text.match(/^mcp\./gm)).toHaveLength(3);
+      expect(limited.content[0]?.text.match(/^tools\./gm)).toHaveLength(3);
       const all = (await client.callTool({ name: 'search_tools', arguments: { query: '' } })) as {
         content: { text: string }[];
       };
@@ -997,7 +1047,7 @@ describe('code-mode catalog across requests', () => {
         arguments: { query: 'tool thing '.repeat(150_000) },
       })) as { content: { text: string }[] };
       expect(Date.now() - started).toBeLessThan(1_500);
-      expect(huge.content[0]?.text).toContain('mcp.healthy.tool_');
+      expect(huge.content[0]?.text).toContain('tools.healthy__tool_');
 
       const describeStarted = Date.now();
       await client.callTool({ name: 'describe_tool', arguments: { server: 'healthy', tool: 'x'.repeat(1_600_000) } });
@@ -1030,7 +1080,7 @@ describe('code-mode work on the serving thread', () => {
         const started = performance.now();
         const result = await client.callTool({ name: 'search_tools', arguments: { query: 'ping' } });
         durations.push(performance.now() - started);
-        expect(JSON.stringify(result)).toContain('mcp.healthy.ping()');
+        expect(JSON.stringify(result)).toContain('tools.healthy__ping(');
       }
       expect(durations[0]).toBeGreaterThanOrEqual(400);
       expect(durations[1]).toBeLessThan(300);
@@ -1070,7 +1120,7 @@ describe('code-mode work on the serving thread', () => {
       const result = (await client.callTool({
         name: 'execute',
         arguments: {
-          code: `try { await mcp.healthy.dump(); return 'got it'; } catch (error) { return error.message; }`,
+          code: `try { await tools.healthy__dump(); return 'got it'; } catch (error) { return error.message; }`,
         },
       })) as { content: { text: string }[] };
       expect(result.content[0]?.text).toContain('returned a result larger than the');
@@ -1108,11 +1158,11 @@ describe('code-mode work on the serving thread', () => {
       last = now;
     }, 10);
     try {
-      expect(big.length).toBeGreaterThan(8 * 1024 * 1024);
+      expect(big.length).toBeGreaterThan(16 * 1024 * 1024);
       const result = (await client.callTool({
         name: 'execute',
         arguments: {
-          code: `try { await mcp.healthy.dump(); return 'got it'; } catch (error) { return error.message; }`,
+          code: `try { await tools.healthy__dump(); return 'got it'; } catch (error) { return error.message; }`,
         },
       })) as { content: { text: string }[] };
       expect(result.content[0]?.text).toContain('returned a result larger than the');

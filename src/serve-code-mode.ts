@@ -1,10 +1,16 @@
+import {
+  CodemodeSandbox,
+  type CodemodeJsonSchema,
+  type CodemodeResult,
+  type CodemodeSandboxOptions,
+  type CodemodeTool,
+  loadQuickJSWasm,
+  toCodemodeIdentifier,
+} from '@earendil-works/pi-codemode';
+import { renderToolSignature } from '@earendil-works/pi-codemode/declarations';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
-import { extractOptions } from './cli/generate/tools.js';
 import { chooseClosestIdentifier } from './cli/identifier-helpers.js';
 import { resolveListTimeout } from './cli/timeouts.js';
-import { formatParameterObjectType } from './cli/list-signature.js';
-import type { SandboxLimits, SandboxOutcome, ToolPayload } from './code-sandbox.js';
-import { createScriptSlots, runScriptInWorker, type ScriptSlots } from './code-sandbox-runner.js';
 import type { ServerDefinition } from './config.js';
 import type { Runtime, ServerToolInfo } from './runtime.js';
 
@@ -20,7 +26,10 @@ export interface CodeModeOptions {
   readonly limits?: Partial<CodeModeLimits>;
 }
 
-export interface CodeModeLimits extends Omit<SandboxLimits, 'maxLogChars' | 'maxResultChars'> {
+export interface CodeModeLimits {
+  readonly timeoutMs: number;
+  readonly memoryBytes: number;
+  readonly maxToolCalls: number;
   readonly maxOutputChars: number;
   readonly maxConcurrentScripts: number;
 }
@@ -33,8 +42,7 @@ export interface CodeModeTools {
 interface CatalogEntry {
   readonly server: string;
   readonly tool: ServerToolInfo;
-  readonly access: string;
-  readonly signature: string;
+  readonly id: string;
 }
 
 export interface Catalog {
@@ -54,14 +62,12 @@ const MAX_QUERY_CHARS = 500;
 const MAX_QUERY_TERMS = 24;
 const MAX_SUGGESTED_NAME_CHARS = 256;
 const MAX_PRETTY_DEPTH = 24;
-// Structured values are cloned to the worker on the serving thread, which costs far more per
-// character than copying one string, so they get an eighth of the text allowance.
+// Structured values are serialized for the sandbox on the serving thread, which costs far more per
+// character than one string, so they get an eighth of the text allowance.
 const STRUCTURED_SHARE = 8;
-// The QuickJS module declares a 2 GiB memory maximum, and the sandbox reserves twice its limit plus overhead.
-const MAX_MEMORY_MB = 1_000;
 const MAX_SEARCH_LIMIT = 50;
 const SUMMARY_CHARS = 160;
-const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const SEARCH_SIGNATURE_CHARS = 2_000;
 
 export function resolveCodeModeLimits(
   overrides: Partial<CodeModeLimits> = {},
@@ -69,13 +75,9 @@ export function resolveCodeModeLimits(
 ): CodeModeLimits {
   return {
     timeoutMs: overrides.timeoutMs ?? readPositiveInt(env.MCPORTER_CODE_MODE_TIMEOUT_MS) ?? 120_000,
-    memoryBytes:
-      overrides.memoryBytes ??
-      Math.min(readPositiveInt(env.MCPORTER_CODE_MODE_MEMORY_MB) ?? 64, MAX_MEMORY_MB) * 1024 * 1024,
+    memoryBytes: overrides.memoryBytes ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MEMORY_MB) ?? 64) * 1024 * 1024,
     maxToolCalls: overrides.maxToolCalls ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TOOL_CALLS) ?? 200,
     maxOutputChars: overrides.maxOutputChars ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_OUTPUT_CHARS) ?? 24_000,
-    maxTransferChars:
-      overrides.maxTransferChars ?? (readPositiveInt(env.MCPORTER_CODE_MODE_MAX_TRANSFER_MB) ?? 16) * 1024 * 1024,
     maxConcurrentScripts: overrides.maxConcurrentScripts ?? readPositiveInt(env.MCPORTER_CODE_MODE_MAX_CONCURRENT) ?? 4,
   };
 }
@@ -121,7 +123,14 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
             ...limits,
             timeoutMs: remainingMs,
           });
-          return renderOutcome(outcome, limits.maxOutputChars);
+          const result = renderOutcome(outcome, limits.maxOutputChars);
+          if (!outcome.ok && catalog.unavailable.length > 0) {
+            result.content.push({
+              type: 'text',
+              text: `Not reachable right now, so not callable: ${catalog.unavailable.map((entry) => `${entry.server} (${entry.reason})`).join('; ')}`,
+            });
+          }
+          return result;
         }
         default:
           return undefined;
@@ -146,15 +155,26 @@ interface CodeModeStore {
   readonly slots: ScriptSlots;
 }
 
+interface ScriptSlots {
+  readonly max: number;
+  active: number;
+  readonly waiting: (() => void)[];
+}
+
 // The HTTP bridge builds a new MCP server, and so new code-mode tools, for every request. Listings
 // and the running-script limit belong to the runtime instead, so they hold across requests and
 // across the /mcp and /mcp/<server> endpoints that share it.
 const stores = new WeakMap<object, CodeModeStore>();
+const warnedCollisions = new Set<string>();
 
 function storeFor(runtime: CodeModeOptions['runtime'], limits: CodeModeLimits): CodeModeStore {
   let store = stores.get(runtime);
   if (!store) {
-    store = { settled: new Map(), pending: new Map(), slots: createScriptSlots(limits.maxConcurrentScripts) };
+    store = {
+      settled: new Map(),
+      pending: new Map(),
+      slots: { max: limits.maxConcurrentScripts, active: 0, waiting: [] },
+    };
     stores.set(runtime, store);
   }
   return store;
@@ -183,18 +203,23 @@ class CatalogCache {
     );
     const entries: CatalogEntry[] = [];
     const unavailable: Catalog['unavailable'] = [];
+    const ids = new Set<string>();
     for (const { server, listing } of listed) {
       if (!listing.tools) {
         unavailable.push({ server, reason: listing.error ?? 'unavailable' });
         continue;
       }
       for (const tool of listing.tools) {
-        const access = `mcp${propertyAccess(server)}${propertyAccess(tool.name)}`;
-        const options = extractOptions(tool);
-        const params = formatParameterObjectType(options);
-        const allOptional = options.every((option) => !option.required);
-        const signature = params ? `${access}(args${allOptional ? '?' : ''}: ${params})` : `${access}()`;
-        entries.push({ server, tool, access, signature });
+        const id = toCodemodeIdentifier(`${server}__${tool.name}`);
+        if (ids.has(id)) {
+          const key = `${server}\u0000${tool.name}`;
+          if (warnedCollisions.has(key)) continue;
+          warnedCollisions.add(key);
+          console.warn(`[mcporter] serve: leaving out '${server}.${tool.name}': its script name ${id} is taken.`);
+          continue;
+        }
+        ids.add(id);
+        entries.push({ server, tool, id });
       }
     }
     return { entries, unavailable };
@@ -268,7 +293,7 @@ function codeModeToolDefinitions(catalog: Catalog): Tool[] {
       name: CODE_MODE_TOOL_NAMES.search,
       description: [
         `Find tools across the served MCP servers by words from their name or description. Servers (tool count): ${serverList}.${unavailable}`,
-        `Each hit is a call signature for ${CODE_MODE_TOOL_NAMES.execute}, e.g. mcp.server.tool(args: { query: string; limit?: number }), and a one-line summary.`,
+        `Each hit is a call signature for ${CODE_MODE_TOOL_NAMES.execute}, e.g. tools.server__tool(args: { query: string; limit?: number }), and a one-line summary.`,
         `An empty query lists every tool, up to the output limit.`,
       ].join(' '),
       inputSchema: {
@@ -316,17 +341,17 @@ const EXECUTE_DESCRIPTION = `Run JavaScript that calls the served MCP tools, and
 Use it to chain, loop over and filter tool calls in one step instead of one call per turn: the intermediate results stay in the script and never enter your context. Find tools with ${CODE_MODE_TOOL_NAMES.search} first; its signatures are the calls to write here.
 
 The code is the body of an async function:
-  const issues = await mcp.linear.list_issues({ assignee: 'me' });
+  const issues = await tools.linear__list_issues({ assignee: 'me' });
   const open = issues.filter((issue) => issue.state !== 'Done');
   return open.map((issue) => issue.title);
 
 Calling tools:
-- mcp.<server>.<tool>(args) calls a tool; use mcp["server-name"] for names that aren't identifiers. call(server, tool, args) does the same with names as strings.
+- tools.<server>__<tool>(args) calls a tool, as the signatures from ${CODE_MODE_TOOL_NAMES.search} show. Characters that are not valid in identifiers become _.
 - A call resolves to the tool's structured content when it has one, else its text, parsed when it is a JSON object or array (other text, numbers included, stays a string so long IDs keep every digit). Several text blocks come back as an array of strings; images and other blocks as objects with their type.
 - A call that fails throws an Error with the tool's message. Run independent calls together with Promise.all.
 - searchTools(query, limit) and describeTool(server, tool) work inside the script too.
 
-The script runs in an isolated JavaScript sandbox: no filesystem, network, process, timers, require or import. It reaches the outside only through these tools. console.log lines come back with the result. Each call starts fresh: nothing carries over to the next one.`;
+The script runs in an isolated JavaScript sandbox: no filesystem, network, process, timers, require or import. It reaches the outside only through these tools. console.log and text(value) lines come back with the result. Each call starts fresh: nothing carries over to the next one.`;
 
 async function executeScript(
   runtime: CodeModeOptions['runtime'],
@@ -334,39 +359,129 @@ async function executeScript(
   code: string,
   slots: ScriptSlots,
   limits: CodeModeLimits
-): Promise<SandboxOutcome> {
-  const toolNames = new Map<string, string[]>();
-  for (const entry of catalog.entries) {
-    const names = toolNames.get(entry.server);
-    if (names) names.push(entry.tool.name);
-    else toolNames.set(entry.server, [entry.tool.name]);
+): Promise<CodemodeResult> {
+  const deadline = Date.now() + limits.timeoutMs;
+  const release = await acquireSlot(slots, deadline);
+  if (!release) {
+    return failure(
+      'timeout',
+      `Nothing ran: no slot was free within ${limits.timeoutMs} ms (MCPORTER_CODE_MODE_MAX_CONCURRENT scripts run at once).`
+    );
   }
-  return await runScriptInWorker(
-    code,
+  let calls = 0;
+  const tools: CodemodeTool[] = catalog.entries.map((entry) => ({
+    name: entry.id,
+    description: summarize(entry.tool.description),
+    async execute(args) {
+      const label = `${entry.server}.${entry.tool.name}`;
+      calls += 1;
+      if (calls > limits.maxToolCalls) {
+        throw new Error(
+          `${label} not called: the script made more than ${limits.maxToolCalls} tool calls (MCPORTER_CODE_MODE_MAX_TOOL_CALLS).`
+        );
+      }
+      if (args !== undefined && (args === null || typeof args !== 'object' || Array.isArray(args))) {
+        throw new Error(`${label} takes one object of arguments.`);
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) throw new Error(`${label} not called: the script is out of time.`);
+      const result = await runtime.callTool(entry.server, entry.tool.name, {
+        args: (args ?? {}) as Record<string, unknown>,
+        timeoutMs: remainingMs,
+      });
+      return toScriptValue(result, label, Math.floor(limits.memoryBytes / 2));
+    },
+  }));
+  const lookup = (execute: (args: unknown[]) => unknown): Omit<CodemodeTool, 'name'> => ({
+    spread: true,
+    execute(args) {
+      calls += 1;
+      if (calls > limits.maxToolCalls) {
+        throw new Error(
+          `The script made more than ${limits.maxToolCalls} tool calls (MCPORTER_CODE_MODE_MAX_TOOL_CALLS).`
+        );
+      }
+      return execute(args as unknown[]);
+    },
+  });
+  const globals: CodemodeTool[] = [
     {
-      catalog: toolNames,
-      async callTool(server, tool, args, timeoutMs) {
-        const result = await runtime.callTool(server, tool, { args, timeoutMs });
-        return toScriptValue(result, `${server}.${tool}`, Math.floor(limits.memoryBytes / 2));
-      },
-      async lookup(kind, args) {
-        if (kind === 'search') {
-          const [query, limit] = args;
-          return searchCatalog(
-            catalog,
-            typeof query === 'string' ? query : '',
-            typeof limit === 'number' ? limit : undefined
-          );
-        }
-        const [server, tool] = args;
+      name: 'searchTools',
+      ...lookup(([query, limit]) =>
+        searchCatalog(catalog, typeof query === 'string' ? query : '', typeof limit === 'number' ? limit : undefined)
+      ),
+    },
+    {
+      name: 'describeTool',
+      ...lookup(([server, tool]) => {
         const described = describeEntry(catalog, stringArg(server), stringArg(tool));
         if ('error' in described) throw new Error(described.error);
         return described.data;
-      },
+      }),
     },
-    { ...limits, maxLogChars: limits.maxOutputChars, maxResultChars: limits.maxOutputChars },
-    slots
+  ];
+  let handedOff = false;
+  const sandbox = new CodemodeSandbox({
+    tools,
+    globals,
+    timeoutMs: Math.max(1, deadline - Date.now()),
+    memoryLimitBytes: limits.memoryBytes,
+    ...(await compiledSandboxAssets()),
+    onWorkerStarted(exited) {
+      handedOff = true;
+      void exited.then(release, release);
+    },
+  });
+  try {
+    return await sandbox.execute(code);
+  } finally {
+    await sandbox.close();
+    if (!handedOff) release();
+  }
+}
+
+// A compiled binary has neither the QuickJS wasm nor pi-codemode's worker on disk: both are
+// embedded, the worker as an extra entrypoint that scripts/build-bun.ts adds at this path.
+async function compiledSandboxAssets(): Promise<Pick<CodemodeSandboxOptions, 'wasm' | 'workerUrl'>> {
+  const bun = (globalThis as { Bun?: { isStandaloneExecutable?: boolean } }).Bun;
+  if (bun?.isStandaloneExecutable !== true) return {};
+  const { default: wasmPath } = await import('./code-mode-wasm.js');
+  return { wasm: loadQuickJSWasm(wasmPath), workerUrl: './src/code-mode-worker.ts' };
+}
+
+// Slots are held until the worker exits, not until the result settles: a stopped worker can keep
+// computing briefly, and it still counts against the limit until it is gone.
+async function acquireSlot(slots: ScriptSlots, deadline: number): Promise<(() => void) | undefined> {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const next = slots.waiting.shift();
+    if (next) next();
+    else slots.active -= 1;
+  };
+  if (slots.active < slots.max) {
+    slots.active += 1;
+    return release;
+  }
+  const turn = Promise.withResolvers<boolean>();
+  const grant = () => turn.resolve(true);
+  slots.waiting.push(grant);
+  const timer = setTimeout(
+    () => {
+      const index = slots.waiting.indexOf(grant);
+      if (index !== -1) slots.waiting.splice(index, 1);
+      turn.resolve(false);
+    },
+    Math.max(0, deadline - Date.now())
   );
+  const granted = await turn.promise;
+  clearTimeout(timer);
+  return granted ? release : undefined;
+}
+
+function failure(kind: 'timeout' | 'sandbox', message: string): CodemodeResult {
+  return { ok: false, error: { kind, message }, output: [], calls: [] };
 }
 
 export function searchCatalog(catalog: Catalog, query: string, limit?: number): ToolSearchHit[] {
@@ -384,9 +499,19 @@ export function searchCatalog(catalog: Catalog, query: string, limit?: number): 
   return scored.slice(0, max).map(({ entry }) => ({
     server: entry.server,
     tool: entry.tool.name,
-    signature: entry.signature,
+    signature: signatureOf(entry, SEARCH_SIGNATURE_CHARS),
     description: summarize(entry.tool.description),
   }));
+}
+
+function signatureOf(entry: CatalogEntry, inputMaxChars?: number): string {
+  const tool = {
+    name: entry.id,
+    inputSchema: entry.tool.inputSchema as CodemodeJsonSchema | undefined,
+    outputSchema: entry.tool.outputSchema as CodemodeJsonSchema | undefined,
+  };
+  const declared = renderToolSignature(tool, inputMaxChars === undefined ? undefined : { inputMaxChars });
+  return `tools.${declared.replace(/;$/, '')}`;
 }
 
 function scoreEntry(entry: CatalogEntry, terms: string[]): number {
@@ -456,16 +581,17 @@ function describeEntry(
       error: `Server '${server}' has no tool '${tool.slice(0, MAX_SUGGESTED_NAME_CHARS)}'.${guess ? ` Did you mean '${guess.value}'?` : ''}`,
     };
   }
+  const signature = signatureOf(entry);
   const data = {
     server: entry.server,
     tool: entry.tool.name,
-    signature: entry.signature,
+    signature,
     description: entry.tool.description ?? '',
     inputSchema: entry.tool.inputSchema ?? { type: 'object' },
     ...(entry.tool.outputSchema ? { outputSchema: entry.tool.outputSchema } : {}),
   };
   const text = [
-    entry.signature,
+    signature,
     '',
     entry.tool.description ?? '(no description)',
     '',
@@ -476,11 +602,11 @@ function describeEntry(
 }
 
 // Converts a tool result on the serving thread with work bounded by the limit, not by the result's
-// size: only the representation the script receives is measured, JSON text goes to the sandbox
-// unparsed, and anything past the limit is refused before it is cloned to the worker.
-export function toScriptValue(result: unknown, label: string, maxChars: number): ToolPayload {
+// size: only the representation the script receives is measured, and anything past the limit is
+// refused before it is parsed or serialized for the sandbox.
+export function toScriptValue(result: unknown, label: string, maxChars: number): unknown {
   if (!result || typeof result !== 'object') {
-    return asValue(result);
+    return result;
   }
   const record = result as {
     isError?: unknown;
@@ -502,9 +628,9 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
       `${label} returned a result larger than the ${limit}-character limit on what a script receives from one tool call (set by MCPORTER_CODE_MODE_MEMORY_MB).`
     );
   const structuredLimit = Math.floor(maxChars / STRUCTURED_SHARE);
-  const bounded = (value: unknown): ToolPayload => {
+  const bounded = (value: unknown): unknown => {
     if (exceedsSize(value, structuredLimit)) throw tooLarge(structuredLimit);
-    return asValue(value);
+    return value;
   };
   if (record.structuredContent !== undefined) {
     return bounded(record.structuredContent);
@@ -516,7 +642,7 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
     return bounded(result);
   }
   if (blocks.length === 0) {
-    return asValue(null);
+    return null;
   }
   if (blocks.length > structuredLimit) {
     throw tooLarge(structuredLimit);
@@ -525,7 +651,7 @@ export function toScriptValue(result: unknown, label: string, maxChars: number):
   if (texts.length === blocks.length && texts.length === 1) {
     const text = texts[0]?.text as string;
     if (text.length > maxChars) throw tooLarge(maxChars);
-    return looksLikeJsonContainer(text) ? { kind: 'json', text } : asValue(text);
+    return looksLikeJsonContainer(text) ? parseOrText(text) : text;
   }
   if (texts.length === blocks.length) {
     return bounded(texts.map((block) => block.text as string));
@@ -621,8 +747,12 @@ function jsonStringLength(text: string, budget: number): number {
   return length;
 }
 
-function asValue(inner: unknown): ToolPayload {
-  return { kind: 'value', value: inner };
+function parseOrText(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
 }
 
 function looksLikeJsonContainer(text: string): boolean {
@@ -639,17 +769,21 @@ function isJsonWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
 }
 
-export function renderOutcome(outcome: SandboxOutcome, maxChars: number): CallToolResult {
+export function renderOutcome(outcome: CodemodeResult, maxChars: number): CallToolResult {
   const sections: string[] = [];
-  if (outcome.logs.length > 0) {
-    sections.push(
-      `Logs:\n${outcome.logs.map((entry) => (entry.level === 'log' ? entry.text : `[${entry.level}] ${entry.text}`)).join('\n')}`
-    );
+  const lines = outcome.output.map((item) =>
+    item.type === 'text' ? item.text : `[image ${item.mimeType}: ${item.data.length} base64 chars, not shown]`
+  );
+  if (lines.length > 0) {
+    sections.push(`Logs:\n${lines.join('\n')}`);
   }
   if (outcome.ok) {
     sections.push(`Result:\n${formatValue(outcome.value, maxChars)}`);
   } else {
-    sections.push(`Error:\n${outcome.error}`);
+    const { error } = outcome;
+    const detail =
+      error.kind === 'script' ? (error.stack ?? `${error.name ?? 'Error'}: ${error.message}`) : error.message;
+    sections.push(`Error:\n${detail}`);
   }
   return textResult(truncateMiddle(sections.join('\n\n'), maxChars), !outcome.ok);
 }
@@ -700,10 +834,6 @@ function summarize(description: string | undefined): string {
   const firstLine = description.trim().split(/\n/)[0] ?? '';
   const sentence = /^(.+?[.!?])(\s|$)/.exec(firstLine)?.[1] ?? firstLine;
   return sentence.length > SUMMARY_CHARS ? `${sentence.slice(0, SUMMARY_CHARS - 1)}…` : sentence;
-}
-
-function propertyAccess(name: string): string {
-  return IDENTIFIER.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
