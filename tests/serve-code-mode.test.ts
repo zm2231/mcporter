@@ -658,7 +658,11 @@ describe('code-mode helpers', () => {
     const started = performance.now();
     expect(() => convert({ content: manyBlocks })).toThrow('125-character limit');
     expect(performance.now() - started).toBeLessThan(50);
-    for (const value of [{ a: [true, false, null, 12, 'xy'] }, { nested: { deep: [[1], [2, 3]] }, k: 'v' }]) {
+    for (const value of [
+      { a: [true, false, null, 12, 'xy'] },
+      { nested: { deep: [[1], [2, 3]] }, k: 'v' },
+      { 'q"uote\\': 'line\nbreak\t\u0000\u001f "x" \\ \ud83d\ude00 \ud800' },
+    ]) {
       const json = JSON.stringify(value).length;
       expect(toScriptValue({ structuredContent: value }, 'x', json * STRUCTURED_LIMIT_FACTOR)).toEqual({
         kind: 'value',

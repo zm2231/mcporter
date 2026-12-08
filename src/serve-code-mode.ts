@@ -551,7 +551,7 @@ function exceedsSize(value: unknown, limit: number): boolean {
     const current = stack.pop();
     switch (typeof current) {
       case 'string':
-        remaining -= current.length + 2;
+        remaining -= jsonStringLength(current, remaining);
         break;
       case 'number':
       case 'bigint':
@@ -577,7 +577,7 @@ function exceedsSize(value: unknown, limit: number): boolean {
           let separator = 0;
           for (const key in current) {
             if (!Object.hasOwn(current, key)) continue;
-            remaining -= key.length + 3 + separator;
+            remaining -= jsonStringLength(key, remaining) + 1 + separator;
             separator = 1;
             if (remaining < 0) return true;
             stack.push((current as Record<string, unknown>)[key]);
@@ -590,6 +590,35 @@ function exceedsSize(value: unknown, limit: number): boolean {
     if (remaining < 0) return true;
   }
   return false;
+}
+
+// The length of a string written as JSON, quotes and escapes included, or more than `budget` once it
+// is known to pass it, so a long string costs no more to measure than the budget.
+function jsonStringLength(text: string, budget: number): number {
+  let length = text.length + 2;
+  for (let index = 0; index < text.length && length <= budget; index += 1) {
+    const code = text.charCodeAt(index);
+    if (
+      code === 0x22 ||
+      code === 0x5c ||
+      code === 0x08 ||
+      code === 0x0c ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x09
+    ) {
+      length += 1;
+    } else if (code < 0x20) {
+      length += 5;
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      const pair =
+        code <= 0xdbff
+          ? (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00
+          : (text.charCodeAt(index - 1) & 0xfc00) === 0xd800;
+      if (!pair) length += 5;
+    }
+  }
+  return length;
 }
 
 function asValue(inner: unknown): ToolPayload {
