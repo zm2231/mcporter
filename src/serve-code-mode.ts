@@ -36,7 +36,11 @@ export interface CodeModeLimits {
 
 export interface CodeModeTools {
   list(): Promise<Tool[]>;
-  call(name: string, args: Record<string, unknown> | undefined): Promise<CallToolResult | undefined>;
+  call(
+    name: string,
+    args: Record<string, unknown> | undefined,
+    signal?: AbortSignal
+  ): Promise<CallToolResult | undefined>;
 }
 
 interface CatalogEntry {
@@ -97,7 +101,7 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
       return codeModeToolDefinitions(catalog);
     },
 
-    async call(name, args = {}) {
+    async call(name, args = {}, signal) {
       switch (name) {
         case CODE_MODE_TOOL_NAMES.search: {
           const catalog = await loadCatalog();
@@ -117,12 +121,17 @@ export function createCodeModeTools(options: CodeModeOptions): CodeModeTools {
             return textResult('execute needs `code`: the body of an async JavaScript function.', true);
           }
           const startedAt = Date.now();
-          const catalog = await loadCatalog();
+          const catalog = await untilAborted(loadCatalog(), signal);
+          if (!catalog) return renderOutcome(failure('aborted', CANCELLED), limits.maxOutputChars);
           const remainingMs = Math.max(1, limits.timeoutMs - (Date.now() - startedAt));
-          const outcome = await executeScript(options.runtime, catalog, args.code, store.slots, {
-            ...limits,
-            timeoutMs: remainingMs,
-          });
+          const outcome = await executeScript(
+            options.runtime,
+            catalog,
+            args.code,
+            store.slots,
+            { ...limits, timeoutMs: remainingMs },
+            signal
+          );
           const result = renderOutcome(outcome, limits.maxOutputChars);
           if (!outcome.ok && catalog.unavailable.length > 0) {
             result.content.push({
@@ -358,10 +367,15 @@ async function executeScript(
   catalog: Catalog,
   code: string,
   slots: ScriptSlots,
-  limits: CodeModeLimits
+  limits: CodeModeLimits,
+  signal?: AbortSignal
 ): Promise<CodemodeResult> {
   const deadline = Date.now() + limits.timeoutMs;
-  const release = await acquireSlot(slots, deadline);
+  const release = await acquireSlot(slots, deadline, signal);
+  if (signal?.aborted) {
+    release?.();
+    return failure('aborted', CANCELLED);
+  }
   if (!release) {
     return failure(
       'timeout',
@@ -372,8 +386,9 @@ async function executeScript(
   const tools: CodemodeTool[] = catalog.entries.map((entry) => ({
     name: entry.id,
     description: summarize(entry.tool.description),
-    async execute(args) {
+    async execute(args, context) {
       const label = `${entry.server}.${entry.tool.name}`;
+      if (context.signal.aborted || signal?.aborted) throw new Error(`${label} not called: ${CANCELLED}`);
       calls += 1;
       if (calls > limits.maxToolCalls) {
         throw new Error(
@@ -421,22 +436,40 @@ async function executeScript(
     },
   ];
   let handedOff = false;
-  const sandbox = new CodemodeSandbox({
-    tools,
-    globals,
-    timeoutMs: Math.max(1, deadline - Date.now()),
-    memoryLimitBytes: limits.memoryBytes,
-    ...(await compiledSandboxAssets()),
-    onWorkerStarted(exited) {
-      handedOff = true;
-      void exited.then(release, release);
-    },
-  });
+  let sandbox: CodemodeSandbox | undefined;
   try {
-    return await sandbox.execute(code);
+    sandbox = new CodemodeSandbox({
+      tools,
+      globals,
+      timeoutMs: Math.max(1, deadline - Date.now()),
+      memoryLimitBytes: limits.memoryBytes,
+      ...(await compiledSandboxAssets()),
+      onWorkerStarted(exited) {
+        handedOff = true;
+        void exited.then(release, release);
+      },
+    });
+    return await sandbox.execute(code, signal ? { signal } : undefined);
+  } catch (error) {
+    return failure('sandbox', `The sandbox could not run the script: ${describeError(error)}`);
   } finally {
-    await sandbox.close();
+    await sandbox?.close();
     if (!handedOff) release();
+  }
+}
+
+const CANCELLED = 'the client cancelled the call.';
+
+async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (!signal) return await promise;
+  if (signal.aborted) return undefined;
+  const aborted = Promise.withResolvers<undefined>();
+  const onAbort = () => aborted.resolve(undefined);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await Promise.race([promise, aborted.promise]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -451,7 +484,11 @@ async function compiledSandboxAssets(): Promise<Pick<CodemodeSandboxOptions, 'wa
 
 // Slots are held until the worker exits, not until the result settles: a stopped worker can keep
 // computing briefly, and it still counts against the limit until it is gone.
-async function acquireSlot(slots: ScriptSlots, deadline: number): Promise<(() => void) | undefined> {
+async function acquireSlot(
+  slots: ScriptSlots,
+  deadline: number,
+  signal?: AbortSignal
+): Promise<(() => void) | undefined> {
   let released = false;
   const release = () => {
     if (released) return;
@@ -467,20 +504,20 @@ async function acquireSlot(slots: ScriptSlots, deadline: number): Promise<(() =>
   const turn = Promise.withResolvers<boolean>();
   const grant = () => turn.resolve(true);
   slots.waiting.push(grant);
-  const timer = setTimeout(
-    () => {
-      const index = slots.waiting.indexOf(grant);
-      if (index !== -1) slots.waiting.splice(index, 1);
-      turn.resolve(false);
-    },
-    Math.max(0, deadline - Date.now())
-  );
+  const giveUp = () => {
+    const index = slots.waiting.indexOf(grant);
+    if (index !== -1) slots.waiting.splice(index, 1);
+    turn.resolve(false);
+  };
+  const timer = setTimeout(giveUp, Math.max(0, deadline - Date.now()));
+  signal?.addEventListener('abort', giveUp, { once: true });
   const granted = await turn.promise;
   clearTimeout(timer);
+  signal?.removeEventListener('abort', giveUp);
   return granted ? release : undefined;
 }
 
-function failure(kind: 'timeout' | 'sandbox', message: string): CodemodeResult {
+function failure(kind: 'timeout' | 'sandbox' | 'aborted', message: string): CodemodeResult {
   return { ok: false, error: { kind, message }, output: [], calls: [] };
 }
 

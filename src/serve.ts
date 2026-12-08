@@ -183,8 +183,8 @@ export function createBridgeServer(options: ServeOptions): McpServer {
       'tools/list',
       async () => ({ tools: await codeMode.list() }) satisfies ListToolsResult
     );
-    server.server.setRequestHandler('tools/call', async (request) => {
-      const result = await codeMode.call(request.params.name, request.params.arguments);
+    server.server.setRequestHandler('tools/call', async (request, context) => {
+      const result = await codeMode.call(request.params.name, request.params.arguments, context.mcpReq.signal);
       if (!result) {
         throw new McpError(ErrorCode.InvalidParams, `Unknown tool '${request.params.name}'.`);
       }

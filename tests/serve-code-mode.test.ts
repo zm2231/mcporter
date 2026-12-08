@@ -871,7 +871,7 @@ describe('code-mode isolation from the serving process', () => {
     expect(await run('return 1 + 1;')).toEqual({ isError: false, text: 'Result:\n2' });
   });
 
-  it('turns deep tool results and host failures into script errors', async () => {
+  it('delivers deeply nested tool results, and turns host failures into script errors', async () => {
     const { run: deepRun } = sandboxWith({ s: ['t'] }, async () => {
       let value: unknown = 1;
       for (let index = 0; index < 20_000; index += 1) value = [value];
@@ -881,13 +881,113 @@ describe('code-mode isolation from the serving process', () => {
       `try { await tools.s__t({}); return 'delivered'; } catch (error) { return 'error: ' + error.message; }`
     );
     expect(deep.isError).toBe(false);
-    expect(deep.text).toMatch(/^Result:\n(error: |delivered)/);
+    expect(deep.text).toBe('Result:\ndelivered');
 
     const { run: throwingRun } = sandboxWith({ s: ['t'] }, () => {
       throw new Error('sync host throw');
     });
     const thrown = await throwingRun(`try { await tools.s__t({}); } catch (error) { return error.message; }`);
     expect(thrown).toEqual({ isError: false, text: 'Result:\nsync host throw' });
+  });
+
+  it('stops a cancelled script before it starts another tool call, and frees its slot', async () => {
+    let finishFirst: (() => void) | undefined;
+    const calls: string[] = [];
+    const runtime = {
+      listTools: vi.fn(async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }]),
+      callTool: vi.fn(async (_server: string, tool: string, options?: { args?: Record<string, unknown> }) => {
+        calls.push(String(options?.args?.step));
+        if (options?.args?.step === 1) await new Promise<void>((resolve) => (finishFirst = resolve));
+        return { content: [{ type: 'text', text: tool }] };
+      }),
+    };
+    const { codeMode } = withRuntime(runtime, ['s'], { maxConcurrentScripts: 1, timeoutMs: 5_000 });
+    const controller = new AbortController();
+    const pending = codeMode.call(
+      'execute',
+      { code: 'await tools.s__t({ step: 1 }); await tools.s__t({ step: 2 }); return "finished";' },
+      controller.signal
+    );
+    await vi.waitFor(() => expect(calls).toEqual(['1']));
+    controller.abort();
+    const cancelled = await pending;
+    expect(cancelled?.isError).toBe(true);
+    finishFirst?.();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(calls).toEqual(['1']);
+
+    const next = await codeMode.call('execute', { code: 'return await tools.s__t({ step: 3 });' });
+    expect(next).toEqual({ content: [{ type: 'text', text: 'Result:\nt' }] });
+  });
+
+  it('stops the script when an MCP client cancels execute through the bridge', async () => {
+    const calls: unknown[] = [];
+    let finishFirst: (() => void) | undefined;
+    const runtime = {
+      listTools: vi.fn(async (server: string) =>
+        server === 'healthy' ? [{ name: 't', inputSchema: { type: 'object', properties: {} } }] : []
+      ),
+      callTool: vi.fn(async (_server: string, _tool: string, options?: { args?: Record<string, unknown> }) => {
+        calls.push(options?.args?.step);
+        if (options?.args?.step === 1) await new Promise<void>((resolve) => (finishFirst = resolve));
+        return { content: [{ type: 'text', text: 'ok' }] };
+      }),
+    };
+    const { client } = await connectWith(runtime);
+    const controller = new AbortController();
+    const pending = client.callTool(
+      {
+        name: 'execute',
+        arguments: { code: 'await tools.healthy__t({ step: 1 }); await tools.healthy__t({ step: 2 });' },
+      },
+      undefined,
+      { signal: controller.signal }
+    );
+    await vi.waitFor(() => expect(calls).toEqual([1]));
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    finishFirst?.();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(calls).toEqual([1]);
+  });
+
+  it('turns away a cancelled call that is still waiting for a slot, without running it', async () => {
+    const runtime = runtimeFor({ s: async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }] });
+    const { codeMode } = withRuntime(runtime, ['s'], { maxConcurrentScripts: 1, timeoutMs: 5_000 });
+    const busy = codeMode.call('execute', {
+      code: 'const end = Date.now() + 600; while (Date.now() < end) {} return 1;',
+    });
+    const controller = new AbortController();
+    const waiting = codeMode.call('execute', { code: 'return await tools.s__t({});' }, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    controller.abort();
+    const turnedAway = await waiting;
+    expect(turnedAway?.isError).toBe(true);
+    expect(turnedAway?.content[0]).toEqual({ type: 'text', text: expect.stringContaining('cancelled') });
+    expect(runtime.callTool).not.toHaveBeenCalled();
+    expect((await busy)?.isError).toBeUndefined();
+  });
+
+  it('reports a sandbox that fails to start and frees its slot', async () => {
+    const runtime = runtimeFor({ s: async () => [{ name: 't', inputSchema: { type: 'object', properties: {} } }] });
+    const { codeMode } = withRuntime(runtime, ['s'], { maxConcurrentScripts: 1 });
+    const globals = globalThis as { Bun?: unknown };
+    const previous = globals.Bun;
+    globals.Bun = { isStandaloneExecutable: true };
+    let failed: Awaited<ReturnType<typeof codeMode.call>>;
+    try {
+      failed = await codeMode.call('execute', { code: 'return 1;' });
+    } finally {
+      globals.Bun = previous;
+    }
+    expect(failed?.isError).toBe(true);
+    expect(failed?.content[0]).toEqual({
+      type: 'text',
+      text: expect.stringMatching(/^Error:\nThe sandbox could not run the script: /),
+    });
+    expect(await codeMode.call('execute', { code: 'return 2;' })).toEqual({
+      content: [{ type: 'text', text: 'Result:\n2' }],
+    });
   });
 
   it('keeps the event loop free while a script spins', async () => {
